@@ -49,6 +49,8 @@ func runInfoOverview(ac *appContext) func(*cobra.Command, []string) error {
 			if ac.opts.JSON {
 				return overviewPayload(dsm, sys, reboot, rebootErr, store, storeErr), nil
 			}
+			warnPartial(ac.err, "reboot", rebootErr)
+			warnPartial(ac.err, "storage", storeErr)
 			renderInfoHuman(ac.out, dsm, sys, reboot, store)
 			return nil, nil
 		})
@@ -74,6 +76,9 @@ func newInfoUtilizationCmd(ac *appContext) *cobra.Command {
 				if ac.opts.JSON {
 					return utilizationPayload(util, dsm, dsmErr, status, statusErr, store, storeErr), nil
 				}
+				warnPartial(ac.err, "DSM", dsmErr)
+				warnPartial(ac.err, "status", statusErr)
+				warnPartial(ac.err, "storage", storeErr)
 				renderUtilizationHuman(ac.out, util, dsm, status, store)
 				return nil, nil
 			})
@@ -412,6 +417,9 @@ func runInfoDisks(ac *appContext) func(*cobra.Command, []string) error {
 			if ac.opts.JSON {
 				return diskOverviewPayload(store, rows), nil
 			}
+			for _, r := range rows {
+				warnPartial(ac.err, r.Disk.ID+" health", r.HealthError)
+			}
 			renderInfoDisksHuman(ac.out, rows)
 			return nil, nil
 		})
@@ -571,7 +579,23 @@ func diskHealthCell(ui cmdutil.HumanUI, r diskRow) (string, bool) {
 	reasons := []string{}
 	warn := false
 
-	smartStatus := "normal"
+	smartStatus := "unknown"
+	if r.Health != nil {
+		h := r.Health.Overview
+		r.Disk.ExceedBadSectorThr = r.Disk.ExceedBadSectorThr || h.ExceedBadSectorThr
+		r.Disk.BelowRemainLifeThr = r.Disk.BelowRemainLifeThr || h.BelowRemainLifeThr
+		if r.Disk.RemainLife < 0 && h.IsSSD {
+			r.Disk.RemainLife = h.RemainLife
+		}
+		if h.SmartTest != "" && h.SmartTest != "normal" && h.SmartTest != "not_tested" {
+			warn = true
+			reasons = append(reasons, "SMART "+h.SmartTest)
+		}
+		if h.OverviewStatus != "" && h.OverviewStatus != "normal" {
+			warn = true
+			reasons = append(reasons, h.OverviewStatus)
+		}
+	}
 	if r.Health != nil && strings.TrimSpace(r.Health.Overview.Smart) != "" {
 		smartStatus = r.Health.Overview.Smart
 	} else if strings.TrimSpace(r.Disk.SmartStatus) != "" {
@@ -835,4 +859,10 @@ func nextSmartTests(entries []storage.SmartScheduleEntry) string {
 		}
 	}
 	return strings.Join(parts, ", ")
+}
+
+func warnPartial(w io.Writer, name string, err error) {
+	if err != nil {
+		_, _ = fmt.Fprintf(w, "warning: %s information unavailable (%v)\n", name, err)
+	}
 }

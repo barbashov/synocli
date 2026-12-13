@@ -17,6 +17,70 @@ behavior_changes: []
 skill_update_action: "No changes yet."
 ```
 
+## [0.6.0] - 2026-12-14
+
+### Added
+- `ds wait --verify-path /Share/file --sha256 HEX` streams a result via File Station and checks its SHA-256 before reporting success. This helps detect a login page or other unexpected content saved by Download Station.
+- Track and stop File Station transfers with `fs copy status`, `fs copy stop`, `fs move status`, `fs move stop`, `fs delete status` and `fs delete stop`. Each takes the task ID returned by `--async`.
+- `fs compress` and `fs extract` accept `--archive-password` and `--archive-password-stdin`. Use `--credentials-file` for DSM when reading an archive password from stdin.
+- `cli-config init --reuse-session` enables session caching. `cli-config show` reports `reuse_session`.
+
+### Security
+- Credentials, cached sessions and insecure TLS settings are scoped to a profile and endpoint. Changing users clears the inherited password. Session and update caches now use a private directory per config. Old sibling cache files are ignored.
+- Debug output omits attachments and download bodies and redacts signed URLs. Invalid endpoints and transport errors no longer echo credentials.
+- Recursive uploads preflight the tree. Uploads require regular files or directories and absolute remote destinations. Deletion without `-r` requires positive evidence that all targets are files. Downloads use private temporary files and atomic replacement.
+
+### Fixed
+- Auth probes check cached sessions. CLI validation errors use the JSON envelope. Watch errors remain one JSON line. File transfers use the request timeout as an inactivity limit and handle interruption.
+- File Station reports failed background work, task IDs and partial progress. Synchronous checksums, directory sizes and searches display their results. JSON attachments are downloadable. Recursive upload respects `--parents=false` and avoids replaying successful writes.
+- Download Station checks compatible APIs, reports resolved destinations, reads both creation-time fields and checks ambiguous numeric states before failing a wait. Cleanup counts individual failed IDs. Partial BT updates list successful chunks.
+- Storage ETA is scoped to the current operation. Missing SMART status is unknown. Optional info errors are visible in human output.
+- Manual update uses a single release snapshot and tolerates a broken cache. Release builds verify archived bytes. Installation verifies the expected member and replaces the binary atomically.
+- Live pytest defaults to read-only checks. Sandbox writes, external HTTPS content verification and global settings tests each require explicit options. Offline tests cover CLI contracts, failure handling and installation.
+
+### Known limitation
+- A completed Download Station task can contain an unexpected HTML page, including a DSM sign-in page. The CLI reports the status supplied by DSM. For trusted automation, pass both verification flags to ds wait and handle checksum_mismatch. This release does not change NAS networking or Download Station settings.
+
+### Agent Notes
+```yaml
+breaking_changes:
+  - "Changing --endpoint to a different server requires explicit credentials and a separate TLS decision. Changing --user never reuses a saved password."
+  - "cli-config init requires a complete profile. Re-login once after upgrading if reuse_session is enabled."
+  - "Use absolute File Station paths. Symlinks and special upload sources are rejected. Local torrent input requires DS2 and is limited to 16 MiB."
+commands_added:
+  - "fs copy status <task-id>"
+  - "fs copy stop <task-id>"
+  - "fs move status <task-id>"
+  - "fs move stop <task-id>"
+  - "fs delete status <task-id>"
+  - "fs delete stop <task-id>"
+commands_changed:
+  - "auth ping, auth whoami, auth api-info, cli-config init, cli-config show, cli-update"
+  - "ds add, ds get, ds list, ds wait, ds files set, ds files priority, ds cleanup"
+  - "fs upload, fs download, fs get, fs copy, fs move, fs delete, fs compress, fs extract, fs search, fs search clear, fs md5, fs dir-size, fs tasks"
+  - "info, info utilization, info disks, info storage"
+flags_added:
+  - "ds wait --verify-path /Share/path/file --sha256 HEX. Supply both flags and a trusted 64-digit hash. Verification reads the entire file via File Station."
+  - "cli-config init --reuse-session"
+  - "fs compress and fs extract --archive-password <value> or --archive-password-stdin"
+flags_changed:
+  - "On compress/extract --password remains a deprecated archive alias. Use --credentials-file for DSM. Only one secret can use stdin."
+  - "--timeout must be positive and bounds idle time during transfers. --max-wait bounds polling including in-flight requests."
+  - "Use --to for ds add and a share-relative destination. fs upload --parents=false requires an existing parent."
+behavior_changes:
+  - "Verified ds wait returns data.sha256 and data.verified_path. A mismatch exits 4 with checksum_mismatch and error.details containing task_id, bytes, path, expected_sha256 and actual_sha256."
+  - "Exit 1 includes validation_error, connection_error, unsupported_api and partial_failure. DSM login rejection exits 2 with auth_failed. Missing DS task exits 3. Failed tasks exit 4. Timeout exits 5."
+  - "Parse watch stdout as JSONL including the final error. For failed waits inspect error.details.task_id. For partial_failure inspect uploaded_paths, applied, failed_task_ids, cleared_task_ids or remaining_task_ids as applicable. Never blindly retry writes."
+  - "Mixed fs get can succeed with per-file codes. Check every data.files entry. Failed batches can include error.details.failures."
+  - "ds add reports data.destination and task_ids. Legacy creation may return an empty array. Never infer ownership from list position. Use normalized_status and retain raw_status for diagnostics. Verify payload integrity separately from task completion."
+  - "Storage snapshots omit stale ETA. Missing SSD life uses -1. Inspect health errors and optional *_error fields. cli-update returns comparable=false when a local build cannot be compared."
+skill_update_action: >-
+  Refresh the synocli skill for v0.6.0. Check synocli version and the help for ds wait, cli-config init,
+  fs compress, fs extract, fs copy, fs move and fs delete. Document credentials, async task IDs,
+  JSONL errors, partial results and exit codes. Verify the installed CLI with read-only checks.
+  Do not run ds cleanup or global fs tasks-clear as a smoke test.
+```
+
 ## [0.5.0] - 2026-08-13
 
 ### Added

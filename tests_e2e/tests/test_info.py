@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import pytest
-
 from lib.cli import SynoCLI, envelope_data
 
 
@@ -55,7 +54,8 @@ def test_info_disks(cli: SynoCLI) -> None:
     health = data.get("health") or {}
     assert isinstance(health, dict)
     for d in disks:
-        assert d["id"] in health, f"health missing for {d['id']!r}"
+        entry = health[d["id"]]
+        assert "error" not in entry and isinstance(entry["overview"], dict)
 
 
 def test_info_disks_smart_default(cli: SynoCLI) -> None:

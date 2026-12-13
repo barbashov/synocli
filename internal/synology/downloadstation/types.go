@@ -29,6 +29,8 @@ func (e *APIError) Error() string {
 }
 
 type Task struct {
+	CreatedTime int64 `json:"created_time,omitempty"`
+	rawStatus   string
 	ID          string          `json:"id"`
 	Title       string          `json:"title"`
 	Type        string          `json:"type"`
@@ -41,6 +43,7 @@ type Task struct {
 
 func (t *Task) UnmarshalJSON(data []byte) error {
 	type taskAlias struct {
+		CreatedTime int64           `json:"created_time,omitempty"`
 		ID          string          `json:"id"`
 		Title       string          `json:"title"`
 		Type        string          `json:"type"`
@@ -54,6 +57,7 @@ func (t *Task) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
+	t.CreatedTime = aux.CreatedTime
 	t.ID = aux.ID
 	t.Title = aux.Title
 	t.Type = aux.Type
@@ -85,6 +89,7 @@ type TaskAdditional struct {
 type TaskDetail struct {
 	Destination   string `json:"destination,omitempty"`
 	URI           string `json:"uri,omitempty"`
+	CreatedTime   int64  `json:"created_time,omitempty"`
 	CreateTime    int64  `json:"create_time,omitempty"`
 	CompletedTime int64  `json:"completed_time,omitempty"`
 	ErrorDetail   string `json:"error_detail,omitempty"`

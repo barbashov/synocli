@@ -67,10 +67,7 @@ func newAuthAPIInfoCmd(ac *appContext) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return ac.withSession(cmd, joinCommand("auth", "api-info"), func(ctx context.Context, s *session) (any, error) {
-				entries, err := apiinfo.Discover(ctx, s.endpoint, s.authClient.HTTP)
-				if err != nil {
-					return nil, err
-				}
+				entries := s.entries
 				filtered := make(map[string]apiinfo.Entry)
 				for k, v := range entries {
 					if prefix == "" || strings.HasPrefix(k, prefix) {

@@ -81,7 +81,11 @@ func (d *debugRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 		return nil, err
 	}
 	_, _ = fmt.Fprintf(d.out, "[debug] <- status=%s after %s\n", resp.Status, dur)
-	d.logResponseBody(resp)
+	if req.URL.Query().Get("method") == "download" || resp.Header.Get("Content-Disposition") != "" {
+		_, _ = fmt.Fprintf(d.out, "[debug]   response_body=<file omitted> length=%d\n", resp.ContentLength)
+	} else {
+		d.logResponseBody(resp)
+	}
 	if req.URL != nil {
 		for _, c := range resp.Cookies() {
 			_, _ = fmt.Fprintf(d.out, "[debug]   set-cookie %s=%s\n", c.Name, redact.HeaderValue("Set-Cookie", c.Value))
@@ -190,7 +194,7 @@ func summarizeBody(contentType string, body []byte) string {
 	if len(body) > 4096 {
 		return "<omitted: non-JSON body larger than 4KiB>"
 	}
-	return string(body)
+	return "<body omitted>"
 }
 
 func summarizeFormURLEncoded(body []byte) string {
@@ -216,7 +220,7 @@ func summarizeJSON(body []byte) string {
 		if len(body) > 4096 {
 			return "<invalid JSON; omitted: body larger than 4KiB>"
 		}
-		return string(body)
+		return "<body omitted>"
 	}
 	redactJSON(v)
 	out, err := json.Marshal(v)
@@ -230,6 +234,10 @@ func redactJSON(v any) {
 	switch t := v.(type) {
 	case map[string]any:
 		for k, value := range t {
+			if redact.Value(k, "") != "" {
+				t[k] = "<redacted>"
+				continue
+			}
 			if s, ok := value.(string); ok {
 				t[k] = redact.Value(k, s)
 				continue

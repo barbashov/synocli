@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -95,7 +96,7 @@ func TestDeleteSessionIdempotent(t *testing.T) {
 
 func TestSessionPathFromConfig(t *testing.T) {
 	got := SessionPathFromConfig("/home/user/.synocli/config")
-	want := "/home/user/.synocli/session"
+	want := filepath.FromSlash("/home/user/.synocli/.synocli-state/config/session")
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
@@ -114,5 +115,39 @@ func TestWriteSessionCreatesDir(t *testing.T) {
 	}
 	if got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestSessionProfileIsolationAndAtomicity(t *testing.T) {
+	dir := t.TempDir()
+	profile := filepath.Join(dir, "session")
+	if err := os.WriteFile(profile, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	first := SessionPathFromConfig(profile)
+	second := SessionPathFromConfig(filepath.Join(dir, "other"))
+	if first == second || first == profile {
+		t.Fatal(first, second)
+	}
+	var wg sync.WaitGroup
+	for _, user := range []string{"a", "b"} {
+		wg.Go(func() {
+			for range 20 {
+				if err := WriteSession(first, Session{SID: user, User: user, Endpoint: "https://nas"}); err != nil {
+					t.Error(err)
+					return
+				}
+				got, err := LoadSession(first)
+				if err != nil || got.User == "" || got.SID != got.User {
+					t.Error("partial session", err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	b, err := os.ReadFile(profile)
+	if err != nil || string(b) != "original" {
+		t.Fatal("config modified", err)
 	}
 }

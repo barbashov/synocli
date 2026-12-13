@@ -35,7 +35,7 @@ Supported directives:
 }
 
 func newCLIConfigInitCmd(ac *appContext) *cobra.Command {
-	var force bool
+	var force, reuse bool
 	cmd := &cobra.Command{
 		Use:   "init",
 		Short: "Initialize config file",
@@ -59,6 +59,10 @@ func newCLIConfigInitCmd(ac *appContext) *cobra.Command {
 			// Resolve --credentials-file / --password-stdin so the flags are
 			// honored instead of silently writing an empty password.
 			opts := ac.opts
+			opts.ReuseSession = reuse
+			if (opts.CredentialsFile != "" && (opts.User != "" || opts.Password != "" || opts.PasswordStdin)) || (opts.Password != "" && opts.PasswordStdin) {
+				return apperr.New("validation_error", "conflicting credential sources", 1)
+			}
 			if opts.CredentialsFile != "" || opts.PasswordStdin {
 				if err := opts.ResolvePassword(ac.stdin); err != nil {
 					return ac.outputError(joinCommand("cli-config", "init"), "", start, apperr.Wrap("validation_error", "invalid auth options", 1, err))
@@ -69,8 +73,15 @@ func newCLIConfigInitCmd(ac *appContext) *cobra.Command {
 					return ac.outputError(joinCommand("cli-config", "init"), "", start, apperr.Wrap("validation_error", "invalid endpoint", 1, err))
 				}
 			}
+			if opts.Endpoint == "" || opts.User == "" || opts.Password == "" || strings.ContainsAny(opts.User+opts.Password, "\r\n") {
+				return apperr.New("validation_error", "init requires an endpoint, user and a single-line password", 1)
+			}
 			content := buildConfigContent(opts)
-			if err := writeFileAtomic0600(configPath, []byte(content)); err != nil {
+			parsed, parseErr := config.ParseConfigFile(content)
+			if parseErr != nil || parsed.User != opts.User || parsed.Password != opts.Password || parsed.Endpoint != opts.Endpoint {
+				return apperr.New("validation_error", "configuration cannot be saved losslessly", 1)
+			}
+			if err := config.WriteFileAtomic0600(configPath, []byte(content)); err != nil {
 				return ac.outputError(joinCommand("cli-config", "init"), "", start, apperr.Wrap("internal_error", "write config file", 1, err))
 			}
 			data := map[string]any{"path": configPath, "created": true}
@@ -89,6 +100,7 @@ func newCLIConfigInitCmd(ac *appContext) *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&reuse, "reuse-session", false, "Cache and reuse the authenticated session")
 	cmd.Flags().BoolVar(&force, "force", false, "Overwrite existing config file")
 	return cmd
 }
@@ -108,17 +120,23 @@ func newCLIConfigShowCmd(ac *appContext) *cobra.Command {
 			if err != nil {
 				return ac.outputError(joinCommand("cli-config", "show"), "", start, apperr.Wrap("validation_error", "invalid config file", 1, err))
 			}
+			if cfg.Endpoint != "" {
+				if _, err := config.ValidateEndpoint(cfg.Endpoint); err != nil {
+					return apperr.Wrap("validation_error", "invalid configured endpoint", 1, err)
+				}
+			}
 			timeout := "-"
 			if cfg.Timeout > 0 {
 				timeout = cfg.Timeout.String()
 			}
 			data := map[string]any{
-				"path":         configPath,
-				"endpoint":     cfg.Endpoint,
-				"user":         cfg.User,
-				"password":     redactPassword(cfg.Password),
-				"insecure_tls": cfg.InsecureTLS,
-				"timeout":      timeout,
+				"path":          configPath,
+				"endpoint":      cfg.Endpoint,
+				"user":          cfg.User,
+				"password":      redactPassword(cfg.Password),
+				"insecure_tls":  cfg.InsecureTLS,
+				"reuse_session": cfg.ReuseSession,
+				"timeout":       timeout,
 			}
 			if ac.opts.JSON {
 				env := output.NewEnvelope(true, joinCommand("cli-config", "show"), "", start)
@@ -134,6 +152,7 @@ func newCLIConfigShowCmd(ac *appContext) *cobra.Command {
 				{Label: "User", Value: valueOrDash(cfg.User)},
 				{Label: "Password", Value: redactPassword(cfg.Password)},
 				{Label: "Insecure TLS", Value: fmt.Sprintf("%t", cfg.InsecureTLS)},
+				{Label: "Reuse Session", Value: fmt.Sprint(cfg.ReuseSession)},
 				{Label: "Timeout", Value: timeout},
 			})
 			return nil
@@ -155,42 +174,11 @@ func buildConfigContent(cfg config.GlobalOptions) string {
 	_, _ = fmt.Fprintf(&b, "user=%s\n", cfg.User)
 	_, _ = fmt.Fprintf(&b, "password=%s\n", cfg.Password)
 	_, _ = fmt.Fprintf(&b, "insecure_tls=%t\n", cfg.InsecureTLS)
+	_, _ = fmt.Fprintf(&b, "reuse_session=%t\n", cfg.ReuseSession)
 	if cfg.Timeout > 0 {
 		_, _ = fmt.Fprintf(&b, "timeout=%s\n", cfg.Timeout)
 	}
 	return b.String()
-}
-
-// writeFileAtomic0600 writes content through a 0600 temp file and renames it
-// into place. os.WriteFile alone would keep the existing (possibly 0644) mode
-// when overwriting, leaving the plaintext password readable by other users.
-func writeFileAtomic0600(path string, content []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".synocli-config-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	success := false
-	defer func() {
-		_ = tmp.Close()
-		if !success {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		return err
-	}
-	if _, err := tmp.Write(content); err != nil {
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	success = true
-	return nil
 }
 
 func (a *appContext) configPath() (string, error) {

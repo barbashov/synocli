@@ -39,20 +39,23 @@ func PermTooOpen(mode os.FileMode) bool {
 func ValidateEndpoint(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, fmt.Errorf("parse endpoint: %w", err)
+		return nil, errors.New("cannot parse endpoint")
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, fmt.Errorf("endpoint must use http or https: %q", raw)
+		return nil, errors.New("endpoint must use http or https")
 	}
 	if u.User != nil {
 		// Embedded credentials would leak into JSON meta.endpoint and logs.
 		return nil, errors.New("endpoint must not contain credentials (user:password@host)")
 	}
-	if u.Host == "" {
-		return nil, fmt.Errorf("endpoint must include host: %q", raw)
+	if u.Hostname() == "" {
+		return nil, errors.New("endpoint must include host")
 	}
 	if u.Path != "" && u.Path != "/" {
 		return nil, errors.New("endpoint must not contain path")
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, errors.New("endpoint must not contain query or fragment")
 	}
 	u.Path = ""
 	u.RawPath = ""
@@ -151,6 +154,9 @@ func ParseConfigFile(content string) (GlobalOptions, error) {
 			d, err := time.ParseDuration(value)
 			if err != nil {
 				return GlobalOptions{}, fmt.Errorf("invalid config value for timeout at line %d: %w", lineNo, err)
+			}
+			if d <= 0 {
+				return GlobalOptions{}, errors.New("timeout must be positive")
 			}
 			out.Timeout = d
 		case "reuse_session":

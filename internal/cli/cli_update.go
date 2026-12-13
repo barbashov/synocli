@@ -25,10 +25,8 @@ func newCLIUpdateCmd(ac *appContext) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			start := time.Now()
 			current := strings.TrimSpace(versionValue())
-			statePath, err := ac.updateStatePath()
-			if err != nil {
-				return ac.outputError(updateCommandName, "", start, apperr.Wrap("internal_error", "resolve update state path", 1, err))
-			}
+			// Manual checks do not depend on a writable or configured home directory.
+			statePath, _ := ac.updateStatePath()
 
 			ctx := cmd.Context()
 			if ctx == nil {
@@ -43,10 +41,14 @@ func newCLIUpdateCmd(ac *appContext) *cobra.Command {
 				return ac.outputError(updateCommandName, "", start, apperr.Wrap("update_check_failed", "check latest release", 1, err))
 			}
 			if !check.UpdateAvailable {
+				message := "already up to date"
+				if !check.Comparable {
+					message = "cannot compare local version, automatic replacement skipped"
+				}
 				data := map[string]any{
 					"current_version": current,
 					"latest_version":  check.LatestVersion,
-					"updated":         false,
+					"updated":         false, "comparable": check.Comparable,
 				}
 				if ac.opts.JSON {
 					env := output.NewEnvelope(true, updateCommandName, "", start)
@@ -59,15 +61,12 @@ func newCLIUpdateCmd(ac *appContext) *cobra.Command {
 				cmdutil.PrintKVBlock(ac.out, "CLI Update", []cmdutil.KVField{
 					{Label: "Current", Value: current},
 					{Label: "Latest", Value: check.LatestVersion},
-					{Label: "Result", Value: "already up to date"},
+					{Label: "Result", Value: message},
 				})
 				return nil
 			}
 
-			rel, err := client.FetchLatestRelease(ctx)
-			if err != nil {
-				return ac.outputError(updateCommandName, "", start, apperr.Wrap("update_check_failed", "fetch latest release assets", 1, err))
-			}
+			rel := check.Release
 			exePath, err := os.Executable()
 			if err != nil {
 				return ac.outputError(updateCommandName, "", start, apperr.Wrap("internal_error", "resolve executable path", 1, err))

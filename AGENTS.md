@@ -41,7 +41,7 @@ Without Docker (direct pytest):
 ```
 pytest tests_e2e/ --endpoint <url> --credentials-file <path> [--insecure-tls]
 ```
-See `tests_e2e/README.md` for the full option list and per-file coverage map.
+Read-only by default. Writes require SANDBOX=1 with BASE, global changes require GLOBAL_SETTINGS=1, and HTTPS payload verification requires EXTERNAL=1 plus sandbox. See `tests_e2e/README.md` for the full option list and per-file coverage map.
 
 ## Coding Conventions
 - Go 1.26, `gofmt`-clean.
@@ -55,7 +55,7 @@ Short imperative subject lines: `Fix DS add URL handling`, `Add CI pipeline`, `R
 
 ## Versioning and Releases
 - SemVer is mandatory. Release tags must be annotated and formatted as `vX.Y.Z`.
-- Current baseline release: `v0.1.0` (dated 2026-03-27).
+- Current baseline release: `v0.6.0` (dated 2026-12-14).
 - Every release must have a matching `CHANGELOG.md` section: `## [X.Y.Z] - YYYY-MM-DD`.
 - Every release section must include `### Agent Notes` with YAML keys:
   - `breaking_changes`
@@ -69,7 +69,7 @@ Short imperative subject lines: `Fix DS add URL handling`, `Add CI pipeline`, `R
 - Release flow:
   1. Update `CHANGELOG.md` (`Unreleased` -> new version section) and commit.
   2. Run `make release-check VERSION=vX.Y.Z`.
-  3. Run `make release VERSION=vX.Y.Z` (requires clean working tree).
+  3. Push main to its upstream, then run `make release VERSION=vX.Y.Z` (requires clean working tree).
   4. Push: `git push origin main vX.Y.Z`.
 
 ## Security

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"synocli/internal/apperr"
 	"synocli/internal/redact"
 )
 
@@ -58,18 +59,20 @@ var defaultAPIs = map[string]APISpec{
 }
 
 type Client struct {
-	endpoint string
-	sid      string
-	http     *http.Client
-	apis     map[string]APISpec
+	OnMutation func()
+	endpoint   string
+	sid        string
+	http       *http.Client
+	apis       map[string]APISpec
 }
 
 type APIError struct {
-	Code    int
-	SubCode int
-	Path    string
-	Name    string
-	Reason  string
+	Failures []PathError
+	Code     int
+	SubCode  int
+	Path     string
+	Name     string
+	Reason   string
 }
 
 func (e *APIError) Error() string {
@@ -97,7 +100,7 @@ type baseResponse struct {
 	} `json:"error,omitempty"`
 }
 
-type apiSubError struct {
+type PathError struct {
 	Code   int    `json:"code"`
 	Path   string `json:"path"`
 	Name   string `json:"name"`
@@ -164,7 +167,7 @@ func NewClient(endpoint, sid string, httpClient *http.Client, apis map[string]AP
 		if !strings.HasPrefix(v.Path, "/") {
 			v.Path = "/webapi/" + v.Path
 		}
-		if v.Version <= 0 {
+		if v.Version == 0 {
 			if d, ok := cfg[k]; ok {
 				v.Version = d.Version
 			} else {
@@ -188,6 +191,9 @@ func (c *Client) API(key string) APISpec {
 
 func (c *Client) Call(ctx context.Context, apiKey, method string, params url.Values, out any) error {
 	api := c.API(apiKey)
+	if api.Version < 0 {
+		return apperr.New("unsupported_api", "incompatible "+api.Name, 1)
+	}
 	vals := url.Values{}
 	vals.Set("api", api.Name)
 	vals.Set("version", strconv.Itoa(api.Version))
@@ -204,7 +210,7 @@ func (c *Client) Call(ctx context.Context, apiKey, method string, params url.Val
 		return fmt.Errorf("build request: %w", err)
 	}
 	req.AddCookie(&http.Cookie{Name: "id", Value: c.sid})
-	resp, err := c.http.Do(req)
+	resp, err := redact.Do(c.http, req)
 	if err != nil {
 		return fmt.Errorf("request failed: %w", redact.Error(err))
 	}
@@ -214,6 +220,9 @@ func (c *Client) Call(ctx context.Context, apiKey, method string, params url.Val
 
 func (c *Client) Upload(ctx context.Context, params map[string]string, localPath string) (map[string]any, error) {
 	api := c.API(APIUpload)
+	if api.Version < 0 {
+		return nil, apperr.New("unsupported_api", "incompatible "+api.Name, 1)
+	}
 	f, err := os.Open(localPath)
 	if err != nil {
 		return nil, fmt.Errorf("open upload file: %w", err)
@@ -270,7 +279,7 @@ func (c *Client) Upload(ctx context.Context, params map[string]string, localPath
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	req.AddCookie(&http.Cookie{Name: "id", Value: c.sid})
-	resp, err := c.transferClient().Do(req)
+	resp, err := c.transfer(req)
 	if err != nil {
 		_ = pr.CloseWithError(err)
 		writeErr := <-errCh
@@ -299,6 +308,9 @@ func (c *Client) Upload(ctx context.Context, params map[string]string, localPath
 
 func (c *Client) Download(ctx context.Context, params url.Values) (*http.Response, error) {
 	api := c.API(APIDownload)
+	if api.Version < 0 {
+		return nil, apperr.New("unsupported_api", "incompatible "+api.Name, 1)
+	}
 	vals := url.Values{}
 	vals.Set("api", api.Name)
 	vals.Set("version", strconv.Itoa(api.Version))
@@ -315,9 +327,13 @@ func (c *Client) Download(ctx context.Context, params url.Values) (*http.Respons
 		return nil, fmt.Errorf("build download request: %w", err)
 	}
 	req.AddCookie(&http.Cookie{Name: "id", Value: c.sid})
-	resp, err := c.transferClient().Do(req)
+	resp, err := c.transfer(req)
 	if err != nil {
 		return nil, fmt.Errorf("download request failed: %w", redact.Error(err))
+	}
+	if err := checkDownload(resp); err != nil {
+		_ = resp.Body.Close()
+		return nil, err
 	}
 	return resp, nil
 }
@@ -325,7 +341,7 @@ func (c *Client) Download(ctx context.Context, params url.Values) (*http.Respons
 // transferClient returns a copy of the shared HTTP client with no wall-clock
 // Timeout, for streaming uploads/downloads. The shared client's Timeout bounds
 // the entire request including the body, which would abort a large but
-// healthy transfer; cancellation here is driven solely by the request context.
+// healthy transfer; transfer tracks idle time independently.
 func (c *Client) transferClient() *http.Client {
 	tc := *c.http
 	tc.Timeout = 0
@@ -346,6 +362,7 @@ func decodeJSON(r io.Reader, out any) error {
 		if base.Error != nil && len(base.Error.Errors) > 0 {
 			parsed := parseSubErrors(base.Error.Errors)
 			if len(parsed) > 0 {
+				apiErr.Failures = parsed
 				apiErr.SubCode = parsed[0].Code
 				apiErr.Path = parsed[0].Path
 				apiErr.Name = parsed[0].Name
@@ -363,22 +380,22 @@ func decodeJSON(r io.Reader, out any) error {
 	return nil
 }
 
-func parseSubErrors(raw json.RawMessage) []apiSubError {
-	var arr []apiSubError
+func parseSubErrors(raw json.RawMessage) []PathError {
+	var arr []PathError
 	if err := json.Unmarshal(raw, &arr); err == nil && len(arr) > 0 {
 		return arr
 	}
-	var one apiSubError
+	var one PathError
 	if err := json.Unmarshal(raw, &one); err == nil {
 		if one.Code != 0 || one.Path != "" || one.Name != "" || one.Reason != "" {
-			return []apiSubError{one}
+			return []PathError{one}
 		}
 	}
 	var nameOnly struct {
 		Name string `json:"name"`
 	}
 	if err := json.Unmarshal(raw, &nameOnly); err == nil && nameOnly.Name != "" {
-		return []apiSubError{{Name: nameOnly.Name}}
+		return []PathError{{Name: nameOnly.Name}}
 	}
 	return nil
 }

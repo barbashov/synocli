@@ -1,6 +1,8 @@
 package update
 
 import (
+	"synocli/internal/config"
+
 	"archive/tar"
 	"archive/zip"
 	"bytes"
@@ -14,7 +16,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -78,6 +79,8 @@ type State struct {
 }
 
 type CheckResult struct {
+	Release         Release
+	Comparable      bool
 	CurrentVersion  string
 	LatestVersion   string
 	UpdateAvailable bool
@@ -125,7 +128,7 @@ func (c *Client) apiBaseURL() string {
 }
 
 func StatePathFromConfig(configPath string) string {
-	return filepath.Join(filepath.Dir(configPath), "update-check.json")
+	return config.StatePath(configPath, "update-check.json")
 }
 
 func LoadState(statePath string) (State, error) {
@@ -212,8 +215,13 @@ func ShouldBackgroundCheck(now time.Time, st State) bool {
 
 func (c *Client) CheckForUpdate(ctx context.Context, currentVersion, statePath string, force bool) (CheckResult, error) {
 	res := CheckResult{CurrentVersion: strings.TrimSpace(currentVersion)}
-	st, err := LoadState(statePath)
-	if err != nil {
+	_, res.Comparable = parseSemverPrefix(res.CurrentVersion)
+	var st State
+	var err error
+	if statePath != "" {
+		st, err = LoadState(statePath)
+	}
+	if err != nil && !force {
 		return res, err
 	}
 	if !force && !ShouldBackgroundCheck(c.now(), st) {
@@ -224,7 +232,9 @@ func (c *Client) CheckForUpdate(ctx context.Context, currentVersion, statePath s
 	rel, err := c.FetchLatestRelease(ctx)
 	st.LastAttemptAt = c.now()
 	if err != nil {
-		_ = WriteState(statePath, st)
+		if statePath != "" {
+			_ = WriteState(statePath, st)
+		}
 		res.Checked = true
 		res.LatestVersion = strings.TrimSpace(st.LatestVersion)
 		res.UpdateAvailable = IsNewerVersion(res.LatestVersion, res.CurrentVersion)
@@ -232,8 +242,11 @@ func (c *Client) CheckForUpdate(ctx context.Context, currentVersion, statePath s
 	}
 	st.LastSuccessAt = st.LastAttemptAt
 	st.LatestVersion = rel.Tag
-	if writeErr := WriteState(statePath, st); writeErr != nil {
-		return res, writeErr
+	res.Release = rel
+	if statePath != "" {
+		if writeErr := WriteState(statePath, st); writeErr != nil && !force {
+			return res, writeErr
+		}
 	}
 	res.Checked = true
 	res.LatestVersion = rel.Tag
@@ -516,15 +529,15 @@ func verifyChecksum(archiveName string, archiveBytes, sumsBytes []byte) error {
 
 func extractBinary(archiveName string, archiveBytes []byte) ([]byte, error) {
 	if strings.HasSuffix(archiveName, ".tar.gz") {
-		return extractBinaryFromTarGz(archiveBytes)
+		return extractBinaryFromTarGz(archiveBytes, strings.TrimSuffix(archiveName, ".tar.gz")+"/synocli")
 	}
 	if strings.HasSuffix(archiveName, ".zip") {
-		return extractBinaryFromZip(archiveBytes)
+		return extractBinaryFromZip(archiveBytes, strings.TrimSuffix(archiveName, ".zip")+"/synocli.exe")
 	}
 	return nil, fmt.Errorf("unsupported archive format for %s", archiveName)
 }
 
-func extractBinaryFromTarGz(archiveBytes []byte) ([]byte, error) {
+func extractBinaryFromTarGz(archiveBytes []byte, expected string) ([]byte, error) {
 	gz, err := gzip.NewReader(bytes.NewReader(archiveBytes))
 	if err != nil {
 		return nil, fmt.Errorf("open tar.gz: %w", err)
@@ -544,8 +557,7 @@ func extractBinaryFromTarGz(archiveBytes []byte) ([]byte, error) {
 		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
-		name := path.Base(hdr.Name)
-		if name != "synocli" {
+		if hdr.Name != expected {
 			continue
 		}
 		b, err := readCapped(tr, maxArchiveBytes)
@@ -560,13 +572,13 @@ func extractBinaryFromTarGz(archiveBytes []byte) ([]byte, error) {
 	return nil, errors.New("synocli binary not found in archive")
 }
 
-func extractBinaryFromZip(archiveBytes []byte) ([]byte, error) {
+func extractBinaryFromZip(archiveBytes []byte, expected string) ([]byte, error) {
 	zr, err := zip.NewReader(bytes.NewReader(archiveBytes), int64(len(archiveBytes)))
 	if err != nil {
 		return nil, fmt.Errorf("open zip: %w", err)
 	}
 	for _, f := range zr.File {
-		if path.Base(f.Name) != "synocli.exe" && path.Base(f.Name) != "synocli" {
+		if f.Name != expected || !f.Mode().IsRegular() {
 			continue
 		}
 		rc, err := f.Open()

@@ -12,41 +12,13 @@ SHA256_TOOL ?= $(shell command -v sha256sum 2>/dev/null || command -v shasum 2>/
 build:
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o bin/$(BINARY) ./cmd/synocli
 
-build-platform:
-	@if [ -z "$(GOOS)" ] || [ -z "$(GOARCH)" ]; then \
-		echo "GOOS and GOARCH are required (example: make build-platform VERSION=v0.1.0 GOOS=linux GOARCH=amd64)"; \
-		exit 1; \
-	fi
-	@if [ -z "$(VERSION)" ]; then \
-		echo "VERSION is required (example: make build-platform VERSION=v0.1.0 GOOS=linux GOARCH=amd64)"; \
-		exit 1; \
-	fi
-	@mkdir -p "$(DIST_DIR)"
-	@tmpdir="$$(mktemp -d)"; \
-		archive_base="$(BINARY)_$(VERSION)_$(GOOS)_$(GOARCH)"; \
-		stage_dir="$$tmpdir/$$archive_base"; \
-		bin_name="$(BINARY)"; \
-		if [ "$(GOOS)" = "windows" ]; then bin_name="$(BINARY).exe"; fi; \
-		mkdir -p "$$stage_dir"; \
-		CGO_ENABLED=0 GOOS="$(GOOS)" GOARCH="$(GOARCH)" go build -ldflags "$(LDFLAGS)" -o "$$stage_dir/$$bin_name" ./cmd/synocli; \
-		if [ "$(GOOS)" = "windows" ]; then \
-			( cd "$$tmpdir" && zip -rq "$(CURDIR)/$(DIST_DIR)/$$archive_base.zip" "$$archive_base" ); \
-		else \
-			tar -C "$$tmpdir" -czf "$(DIST_DIR)/$$archive_base.tar.gz" "$$archive_base"; \
-		fi; \
-		rm -rf "$$tmpdir"
+export VERSION GOOS GOARCH DIST_DIR PLATFORMS LDFLAGS
 
-build-release: clean-dist
-	@if [ -z "$(VERSION)" ]; then \
-		echo "VERSION is required (example: make build-release VERSION=v0.1.0)"; \
-		exit 1; \
-	fi
-	@for platform in $(PLATFORMS); do \
-		os="$${platform%/*}"; \
-		arch="$${platform#*/}"; \
-		$(MAKE) --no-print-directory build-platform VERSION="$(VERSION)" GOOS="$$os" GOARCH="$$arch" DIST_DIR="$(DIST_DIR)"; \
-	done
-	@$(MAKE) --no-print-directory checksums DIST_DIR="$(DIST_DIR)"
+build-platform:
+	@bash scripts/build-release.sh platform
+
+build-release:
+	@bash scripts/build-release.sh all
 
 checksums:
 	@if [ -z "$(SHA256_TOOL)" ]; then \
@@ -62,7 +34,8 @@ checksums:
 	fi
 
 clean-dist:
-	rm -rf "$(DIST_DIR)"
+	@test "$(DIST_DIR)" = dist || { echo "clean-dist only supports dist"; exit 1; }
+	rm -f dist/synocli_v*.tar.gz dist/synocli_v*.zip dist/SHA256SUMS
 
 test:
 	go test ./...
@@ -87,18 +60,18 @@ release:
 #
 # Usage:
 #   make test-e2e ENDPOINT=https://nas:5001 CREDS=./creds [INSECURE_TLS=1]
-#       [BASE=/volume1/synocli-e2e] [PYTEST_ARGS="-k bandwidth -x"]
+#       [SANDBOX=1 BASE=/Data] [PYTEST_ARGS="-k bandwidth -x"]
 #
 # The credentials file is bind-mounted read-only; the entrypoint copies it
 # into the container and enforces mode 0600.
 
 E2E_IMAGE ?= synocli-e2e:latest
-E2E_TORRENT_CACHE ?= $(CURDIR)/tests_e2e/.cache
+E2E_CACHE ?= $(CURDIR)/tests_e2e/.cache
 
 test-e2e-build:
 	docker build -f tests_e2e/Dockerfile -t $(E2E_IMAGE) .
 
-test-e2e: test-e2e-build
+test-e2e:
 	@if [ -z "$(ENDPOINT)" ]; then \
 		echo "ENDPOINT is required (example: make test-e2e ENDPOINT=https://nas:5001 CREDS=./creds)"; \
 		exit 1; \
@@ -111,16 +84,19 @@ test-e2e: test-e2e-build
 		echo "CREDS file not found: $(CREDS)"; \
 		exit 1; \
 	fi
-	@mkdir -p "$(E2E_TORRENT_CACHE)"
-	docker run --rm -t \
+	@case "$(INSECURE_TLS)" in ""|0|1) ;; *) echo "INSECURE_TLS must be 0 or 1"; exit 1;; esac
+	@if [ "$(SANDBOX)" = 1 ] && [ -z "$(BASE)" ]; then echo "BASE required with SANDBOX=1"; exit 1; fi
+	@$(MAKE) --no-print-directory test-e2e-build
+	@mkdir -p "$(E2E_CACHE)"
+	docker run --rm \
 		--user $$(id -u):$$(id -g) \
-		-v "$(abspath $(CREDS)):/creds:ro" \
-		-v "$(E2E_TORRENT_CACHE):/work/tests_e2e/.cache" \
+		-v "$(if $(filter /%,$(CREDS)),$(CREDS),$(CURDIR)/$(CREDS)):/creds:ro" \
+		-v "$(E2E_CACHE):/work/tests_e2e/.cache" \
 		$(E2E_IMAGE) \
 		--endpoint "$(ENDPOINT)" \
-		$(if $(INSECURE_TLS),--insecure-tls,) \
-		$(if $(BASE),--base $(BASE),) \
-		$(if $(DS_DESTINATION),--ds-destination $(DS_DESTINATION),) \
-		$(if $(REFRESH_TORRENT_CACHE),--refresh-torrent-cache,) \
+		$(if $(filter 1,$(INSECURE_TLS)),--insecure-tls,) \
+		$(if $(BASE),--base "$(BASE)",) \
+		$(if $(DS_DESTINATION),--ds-destination "$(DS_DESTINATION)",) \
+		$(if $(filter 1,$(SANDBOX)),--sandbox,) $(if $(filter 1,$(EXTERNAL)),--external,) $(if $(filter 1,$(GLOBAL_SETTINGS)),--global-settings,) \
 		-v \
 		$(PYTEST_ARGS)

@@ -7,7 +7,7 @@ import (
 )
 
 func (c *Client) AddURI(ctx context.Context, uri, destination string) ([]string, error) {
-	dest, err := c.resolveDestination(ctx, destination)
+	dest, err := c.ResolveDestination(ctx, destination)
 	if err != nil {
 		return nil, err
 	}

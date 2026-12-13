@@ -14,9 +14,21 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"synocli/internal/apperr"
+	"synocli/internal/redact"
 )
 
+const maxTorrentSize = 16 << 20
+
 func openAndStatTorrent(path string) (*os.File, int64, error) {
+	before, err := os.Lstat(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !before.Mode().IsRegular() || before.Size() > maxTorrentSize || strings.ContainsAny(filepath.Base(path), "\r\n") {
+		return nil, 0, fmt.Errorf("expected a regular torrent file up to 16 MiB with a single-line name")
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, 0, fmt.Errorf("open torrent file: %w", err)
@@ -25,6 +37,10 @@ func openAndStatTorrent(path string) (*os.File, int64, error) {
 	if err != nil {
 		_ = f.Close()
 		return nil, 0, fmt.Errorf("stat torrent file: %w", err)
+	}
+	if !os.SameFile(before, st) || st.Size() > maxTorrentSize {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("torrent changed while opening")
 	}
 	return f, st.Size(), nil
 }
@@ -38,13 +54,17 @@ func buildTorrentMultipart(r io.Reader, textFields [][2]string, fileFieldName, f
 		}
 	}
 	h := make(textproto.MIMEHeader)
-	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, fileFieldName, fileName))
+	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, fileFieldName, strings.NewReplacer("\\", "\\\\", "\"", "\\\"").Replace(fileName)))
 	h.Set("Content-Type", "application/x-bittorrent")
 	part, err := mw.CreatePart(h)
 	if err != nil {
 		return nil, "", err
 	}
-	if _, err := io.Copy(part, r); err != nil {
+	n, err := io.Copy(part, io.LimitReader(r, maxTorrentSize+1))
+	if n > maxTorrentSize {
+		return nil, "", fmt.Errorf("torrent exceeds 16 MiB")
+	}
+	if err != nil {
 		return nil, "", err
 	}
 	if err := mw.Close(); err != nil {
@@ -60,11 +80,14 @@ func (c *Client) postTorrent(ctx context.Context, reqURL string, body *bytes.Buf
 	}
 	req.Header.Set("Content-Type", contentType)
 	req.AddCookie(&http.Cookie{Name: "id", Value: c.sid})
-	return c.http.Do(req)
+	return redact.Do(c.http, req)
 }
 
 func (c *Client) AddTorrent(ctx context.Context, torrentPath, destination string) ([]string, error) {
-	dest, err := c.resolveDestination(ctx, destination)
+	if !c.isDS2() {
+		return nil, apperr.New("unsupported_api", "local torrent upload requires Download Station 2", 1)
+	}
+	dest, err := c.ResolveDestination(ctx, destination)
 	if err != nil {
 		return nil, err
 	}
@@ -78,7 +101,7 @@ func (c *Client) AddTorrent(ctx context.Context, torrentPath, destination string
 	return taskIDs, nil
 }
 
-func (c *Client) resolveDestination(ctx context.Context, destination string) (string, error) {
+func (c *Client) ResolveDestination(ctx context.Context, destination string) (string, error) {
 	dest := destination
 	if strings.TrimSpace(dest) == "" {
 		defDest, err := c.getDefaultDestination(ctx)
@@ -86,7 +109,7 @@ func (c *Client) resolveDestination(ctx context.Context, destination string) (st
 			return "", fmt.Errorf("destination is required and default_destination could not be fetched: %w", err)
 		}
 		if strings.TrimSpace(defDest) == "" {
-			return "", fmt.Errorf("destination is required and default_destination is empty; pass --destination")
+			return "", fmt.Errorf("destination is required and default_destination is empty; pass --to")
 		}
 		dest = defDest
 	}
@@ -94,42 +117,11 @@ func (c *Client) resolveDestination(ctx context.Context, destination string) (st
 }
 
 func (c *Client) getDefaultDestination(ctx context.Context) (string, error) {
-	type infoResp struct {
-		Success bool `json:"success"`
-		Data    struct {
-			DefaultDestination string `json:"default_destination"`
-		} `json:"data"`
-		Error *struct {
-			Code int `json:"code"`
-		} `json:"error,omitempty"`
-	}
-	vals := url.Values{}
-	vals.Set("api", "SYNO.DownloadStation.Info")
-	vals.Set("version", "2")
-	vals.Set("method", "getconfig")
-	vals.Set("_sid", c.sid)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint+"/webapi/DownloadStation/info.cgi?"+vals.Encode(), nil)
+	cfg, err := c.GetServerConfig(ctx)
 	if err != nil {
 		return "", err
 	}
-	req.AddCookie(&http.Cookie{Name: "id", Value: c.sid})
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	var out infoResp
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", err
-	}
-	if !out.Success {
-		code := 0
-		if out.Error != nil {
-			code = out.Error.Code
-		}
-		return "", &APIError{Code: code}
-	}
-	return out.Data.DefaultDestination, nil
+	return cfg.DefaultDestination, nil
 }
 
 func (c *Client) addTorrentDS2Direct(ctx context.Context, torrentPath, destination string) ([]string, []string, error) {

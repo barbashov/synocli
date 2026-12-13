@@ -251,3 +251,15 @@ func (c *Client) GetHealthInfo(ctx context.Context, device, diskID string) (*Hea
 	hi := raw.HealthInfo
 	return &hi, nil
 }
+
+func (v *Disk) UnmarshalJSON(data []byte) error {
+	type plain Disk
+	v.RemainLife = -1
+	return json.Unmarshal(data, (*plain)(v))
+}
+
+func (v *HealthOverview) UnmarshalJSON(data []byte) error {
+	type plain HealthOverview
+	v.RemainLife = -1
+	return json.Unmarshal(data, (*plain)(v))
+}

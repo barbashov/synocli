@@ -10,25 +10,22 @@ FROM golang:1.26-alpine AS builder
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
-COPY . .
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
 RUN CGO_ENABLED=0 go build -o /out/synocli ./cmd/synocli
 
 
 FROM python:3.12-slim AS runtime
 
-# ca-certificates is needed for HTTPS to webtorrent.io and to the NAS endpoint;
+# ca-certificates is needed for HTTPS to the NAS endpoint;
 # tini gives us clean signal handling so Ctrl-C from `docker run` cleans up the
 # pytest run instead of orphaning it.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates tini \
     && rm -rf /var/lib/apt/lists/*
 
-# Install pytest + plugins as a standalone layer so the rebuild only fires
-# when this line changes. Keep these versions in sync with tests_e2e/pyproject.toml.
-RUN pip install --no-cache-dir \
-    "pytest>=8.0" \
-    "pytest-timeout>=2.3" \
-    "pytest-subtests>=0.13"
+COPY tests_e2e/requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt
 
 WORKDIR /work
 
@@ -37,7 +34,9 @@ WORKDIR /work
 COPY --from=builder /out/synocli /work/bin/synocli
 
 # Copy the test suite last so source edits don't bust earlier layers.
-COPY tests_e2e/ /work/tests_e2e/
+COPY tests_e2e/lib/ /work/tests_e2e/lib/
+COPY tests_e2e/tests/ /work/tests_e2e/tests/
+COPY tests_e2e/conftest.py tests_e2e/pytest.ini /work/tests_e2e/
 
 COPY tests_e2e/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh

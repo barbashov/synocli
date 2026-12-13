@@ -12,6 +12,15 @@ import (
 
 // UploadOne uploads a single local file into the remote directory remotePath.
 func (c *Client) UploadOne(ctx context.Context, localPath, remotePath string, parents, overwrite, skipExisting bool) (map[string]any, error) {
+	if skipExisting && c.API(APIUpload).Version < 3 {
+		exists, _, err := c.Exists(ctx, JoinRemote(remotePath, filepath.Base(localPath)))
+		if err != nil {
+			return nil, err
+		}
+		if exists {
+			return map[string]any{"local_path": localPath, "remote_path": remotePath, "skipped": true}, nil
+		}
+	}
 	params, err := c.buildUploadParams(ctx, remotePath, parents, overwrite, skipExisting)
 	if err != nil {
 		return nil, err
@@ -19,6 +28,9 @@ func (c *Client) UploadOne(ctx context.Context, localPath, remotePath string, pa
 	out, err := c.Upload(ctx, params, localPath)
 	if err != nil {
 		return nil, err
+	}
+	if out == nil {
+		out = map[string]any{}
 	}
 	out["local_path"] = localPath
 	out["remote_path"] = remotePath
@@ -28,6 +40,25 @@ func (c *Client) UploadOne(ctx context.Context, localPath, remotePath string, pa
 // UploadRecursiveCP uploads localDir into remotePath, mirroring the directory tree.
 // If remotePath already exists as a directory the local dir is placed inside it.
 func (c *Client) UploadRecursiveCP(ctx context.Context, localDir, remotePath string, parents, overwrite, skipExisting bool) (map[string]any, error) {
+	localDir, err := filepath.Abs(localDir)
+	if err != nil {
+		return nil, err
+	}
+	if filepath.Base(localDir) == "/" {
+		return nil, apperr.New("validation_error", "cannot upload filesystem root", 1)
+	}
+	err = filepath.WalkDir(localDir, func(p string, d os.DirEntry, e error) error {
+		if e != nil {
+			return e
+		}
+		if !d.IsDir() && !d.Type().IsRegular() {
+			return apperr.New("validation_error", "refusing to upload non-regular file "+p, 1)
+		}
+		return ctx.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
 	exists, isDir, err := c.Exists(ctx, remotePath)
 	if err != nil {
 		return nil, err
@@ -39,10 +70,19 @@ func (c *Client) UploadRecursiveCP(ctx context.Context, localDir, remotePath str
 	if exists && isDir {
 		targetRoot = JoinRemote(remotePath, filepath.Base(localDir))
 	}
-	if err := c.EnsureDir(ctx, targetRoot); err != nil {
+	if !exists && !parents && path.Dir(targetRoot) != "/" {
+		ex, dir, e := c.Exists(ctx, path.Dir(targetRoot))
+		if e != nil {
+			return nil, e
+		}
+		if !ex || !dir {
+			return nil, apperr.New("validation_error", "missing destination parent", 1)
+		}
+	}
+	if err := c.ensureDir(ctx, targetRoot, parents); err != nil {
 		return nil, err
 	}
-	uploaded := 0
+	var completed []string
 	skipped := 0
 	err = filepath.WalkDir(localDir, func(p string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -82,13 +122,21 @@ func (c *Client) UploadRecursiveCP(ctx context.Context, localDir, remotePath str
 		if _, err := c.Upload(ctx, params, p); err != nil {
 			return err
 		}
-		uploaded++
+		completed = append(completed, remoteCurrent)
+		if c.OnMutation != nil {
+			c.OnMutation()
+		}
 		return nil
 	})
 	if err != nil {
+		if len(completed) > 0 {
+			e := apperr.Wrap("partial_failure", "directory upload interrupted", 1, err)
+			e.Details = map[string]any{"uploaded_paths": completed, "skipped_files": skipped}
+			return nil, e
+		}
 		return nil, err
 	}
-	return map[string]any{"local_path": localDir, "remote_path": targetRoot, "uploaded_files": uploaded, "skipped_files": skipped}, nil
+	return map[string]any{"local_path": localDir, "remote_path": targetRoot, "uploaded_files": len(completed), "skipped_files": skipped}, nil
 }
 
 func (c *Client) buildUploadParams(ctx context.Context, remoteDir string, parents, overwrite, skipExisting bool) (map[string]string, error) {

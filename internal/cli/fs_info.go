@@ -78,7 +78,7 @@ func newFSSearchCmd(ac *appContext) *cobra.Command {
 				if !async {
 					snapshot, err := s.fsClient.WaitSearch(ctx, taskID, interval, maxWait)
 					if err != nil {
-						return nil, err
+						return nil, taskError(taskID, err)
 					}
 					res["result"] = snapshot
 				}
@@ -86,6 +86,9 @@ func newFSSearchCmd(ac *appContext) *cobra.Command {
 					return res, nil
 				}
 				cmdutil.PrintKVBlock(ac.out, "Search", []cmdutil.KVField{{Label: "Task ID", Value: taskID}, {Label: "Pattern", Value: pattern}})
+				if snapshot, ok := res["result"].(map[string]any); ok {
+					printSearchResults(ac, snapshot)
+				}
 				return nil, nil
 			})
 		},
@@ -111,12 +114,7 @@ func newFSSearchCmd(ac *appContext) *cobra.Command {
 					if ac.opts.JSON {
 						return out, nil
 					}
-					files := filestation.MapSliceAny(out["files"])
-					rows := make([][]string, 0, len(files))
-					for _, f := range files {
-						rows = append(rows, []string{filestation.ValueFromMap(f, "path"), filestation.ValueFromMap(f, "name")})
-					}
-					cmdutil.PrintTable(ac.out, []string{"Path", "Name"}, rows)
+					printSearchResults(ac, out)
 					return nil, nil
 				})
 			},
@@ -144,23 +142,29 @@ func newFSSearchCmd(ac *appContext) *cobra.Command {
 			Args:  cobra.MinimumNArgs(1),
 			RunE: func(cmd *cobra.Command, args []string) error {
 				return ac.withSession(cmd, joinCommand("fs", "search", "clear"), func(ctx context.Context, s *session) (any, error) {
-					var failed []string
-					for _, taskID := range args {
+					var failed, cleared []string
+					partial := func(err error, remaining []string) error {
+						e := apperr.Wrap("partial_failure", "search cleanup incomplete", 1, err)
+						e.Details = map[string]any{"cleared_task_ids": cleared, "failed_task_ids": failed, "remaining_task_ids": remaining}
+						return e
+					}
+					for i, taskID := range args {
 						err := s.fsClient.Call(ctx, filestation.APISearch, "clean", makeValues("taskid", taskID), nil)
 						if err == nil {
+							s.markCommitted()
+							cleared = append(cleared, taskID)
 							continue
 						}
-						// Only a genuine per-task FileStation error counts as
-						// "this task id failed to clear". Infrastructure or
-						// expired-session errors must propagate so withSession
-						// can retry/re-login.
-						if !isPerTaskFailure(err) {
+						if !isPerTaskFailure(err) && len(cleared) == 0 {
 							return nil, err
 						}
 						failed = append(failed, taskID)
+						if !isPerTaskFailure(err) {
+							return nil, partial(err, args[i+1:])
+						}
 					}
 					if len(failed) > 0 {
-						return nil, apperr.New("partial_failure", fmt.Sprintf("failed to clear task(s): %s", strings.Join(failed, ", ")), 1)
+						return nil, partial(nil, nil)
 					}
 					if ac.opts.JSON {
 						return map[string]any{"cleared": true, "task_ids": args}, nil
@@ -175,4 +179,13 @@ func newFSSearchCmd(ac *appContext) *cobra.Command {
 		},
 	)
 	return cmd
+}
+
+func printSearchResults(ac *appContext, out map[string]any) {
+	files := filestation.MapSliceAny(out["files"])
+	rows := make([][]string, 0, len(files))
+	for _, f := range files {
+		rows = append(rows, []string{filestation.ValueFromMap(f, "path"), filestation.ValueFromMap(f, "name")})
+	}
+	cmdutil.PrintTable(ac.out, []string{"Path", "Name"}, rows)
 }

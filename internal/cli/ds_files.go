@@ -87,11 +87,12 @@ func newDSFilesSetCmd(ac *appContext) *cobra.Command {
 				if err != nil {
 					return nil, err
 				}
+				partial := trackBTChanges(s, id)
 				if err := s.dsClient.SetBTFileWanted(ctx, id, wantIdx, true); err != nil {
-					return nil, err
+					return nil, partial(err)
 				}
 				if err := s.dsClient.SetBTFileWanted(ctx, id, skipIdx, false); err != nil {
-					return nil, err
+					return nil, partial(err)
 				}
 				if ac.opts.JSON {
 					return map[string]any{"task_id": id, "wanted": wantIdx, "skipped": skipIdx}, nil
@@ -144,8 +145,9 @@ func newDSFilesPriorityCmd(ac *appContext) *cobra.Command {
 				if err != nil {
 					return nil, err
 				}
+				partial := trackBTChanges(s, id)
 				if err := s.dsClient.SetBTFilePriority(ctx, id, indices, priority); err != nil {
-					return nil, err
+					return nil, partial(err)
 				}
 				if ac.opts.JSON {
 					return map[string]any{"task_id": id, "priority": priority, "indices": indices}, nil
@@ -304,4 +306,20 @@ func boolYesNo(b bool) string {
 		return "yes"
 	}
 	return "no"
+}
+
+func trackBTChanges(s *session, id string) func(error) error {
+	var applied []map[string]any
+	s.dsClient.OnBTChange = func(field, value string, indices []int64) {
+		s.markCommitted()
+		applied = append(applied, map[string]any{"field": field, "value": value, "indices": indices})
+	}
+	return func(err error) error {
+		if len(applied) == 0 {
+			return err
+		}
+		e := apperr.Wrap("partial_failure", "BT file update interrupted", 1, err)
+		e.Details = map[string]any{"task_id": id, "applied": applied}
+		return e
+	}
 }

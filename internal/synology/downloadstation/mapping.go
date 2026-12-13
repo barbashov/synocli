@@ -6,7 +6,7 @@ func MapTask(t Task) map[string]any {
 		"task_id":           t.ID,
 		"title":             t.Title,
 		"normalized_status": NormalizeStatus(t.Status),
-		"raw_status":        t.Status,
+		"raw_status":        t.originalStatus(),
 		"status_enum":       StatusEnum(t.Status),
 		"status_display":    StatusDisplay(t.Status),
 		"status_extra":      t.StatusExtra,
@@ -27,7 +27,7 @@ func MapTask(t Task) map[string]any {
 		"peer":              PeerOf(t),
 		"file":              FileOf(t),
 	}
-	if code, ok := StatusCode(t.Status); ok {
+	if code, ok := StatusCode(t.originalStatus()); ok {
 		m["status_code"] = code
 	}
 	return m
@@ -61,9 +61,9 @@ func URIOf(t Task) string {
 // CreatedOf returns the task creation time as a Unix timestamp.
 func CreatedOf(t Task) int64 {
 	if t.Additional != nil && t.Additional.Detail != nil {
-		return t.Additional.Detail.CreateTime
+		return max(t.Additional.Detail.CreateTime, t.Additional.Detail.CreatedTime, t.CreatedTime)
 	}
-	return 0
+	return t.CreatedTime
 }
 
 // CompletedOf returns the task completion time as a Unix timestamp.

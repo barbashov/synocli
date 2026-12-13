@@ -17,10 +17,13 @@ type Session struct {
 	User     string `json:"user"`
 }
 
-// SessionPathFromConfig derives the session file path from the directory
-// that contains the config file.
+// StatePath isolates profiles even if their files share a directory.
+func StatePath(configPath, name string) string {
+	return filepath.Join(filepath.Dir(configPath), ".synocli-state", filepath.Base(configPath), name)
+}
+
 func SessionPathFromConfig(configPath string) string {
-	return filepath.Join(filepath.Dir(configPath), "session")
+	return StatePath(configPath, "session")
 }
 
 // LoadSession reads the session file. Returns a zero Session (no error) if the
@@ -43,7 +46,7 @@ func LoadSession(path string) (Session, error) {
 		return Session{}, fmt.Errorf("read session file: %w", err)
 	}
 	var s Session
-	if err := json.Unmarshal(b, &s); err != nil || s.SID == "" || s.Endpoint == "" {
+	if err := json.Unmarshal(b, &s); err != nil || s.SID == "" || s.Endpoint == "" || s.User == "" {
 		// Legacy bare-SID file (or garbage): unusable because it is not bound
 		// to an endpoint; drop it so the next login rewrites the new format.
 		_ = os.Remove(path)
@@ -61,7 +64,7 @@ func WriteSession(path string, s Session) error {
 	if err != nil {
 		return fmt.Errorf("encode session: %w", err)
 	}
-	if err := os.WriteFile(path, append(b, '\n'), 0o600); err != nil {
+	if err := WriteFileAtomic0600(path, append(b, '\n')); err != nil {
 		return fmt.Errorf("write session file: %w", err)
 	}
 	return nil

@@ -53,7 +53,9 @@ ARCHIVE_URL="${BASE_URL}/${ARCHIVE}"
 SUMS_URL="${BASE_URL}/SHA256SUMS"
 
 TMP_DIR="$(mktemp -d)"
+stage=""
 cleanup() {
+  if [[ -n "$stage" ]]; then rm -f "$stage"; fi
   rm -rf "${TMP_DIR}"
 }
 trap cleanup EXIT
@@ -79,21 +81,16 @@ if [[ "${ACTUAL}" != "${EXPECTED}" ]]; then
   exit 1
 fi
 
-tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
-BIN_SRC="$(find "${TMP_DIR}" -type f -name synocli | head -n1)"
-if [[ -z "${BIN_SRC}" ]]; then
-  echo "error: synocli binary not found in archive" >&2
-  exit 1
-fi
-
-mkdir -p "${INSTALL_DIR}"
-TARGET="${INSTALL_DIR}/synocli"
-if command -v install >/dev/null 2>&1; then
-  install -m 0755 "${BIN_SRC}" "${TARGET}"
-else
-  cp "${BIN_SRC}" "${TARGET}"
-  chmod 0755 "${TARGET}"
-fi
+mkdir -p "$INSTALL_DIR"
+TARGET="$INSTALL_DIR/synocli"
+[[ ! -d "$TARGET" ]] || exit 1
+stage="$(mktemp "$INSTALL_DIR/.synocli.XXXXXXXX")"
+member="${ARCHIVE%.tar.gz}/synocli"
+tar -xOzf "$TMP_DIR/$ARCHIVE" "$member" > "$stage"
+test -s "$stage"
+chmod 0755 "$stage"
+mv -f "$stage" "$TARGET"
+stage=""
 
 echo "Installed synocli ${VERSION} to ${TARGET}"
 case ":${PATH}:" in

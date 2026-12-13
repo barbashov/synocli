@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"synocli/internal/redact"
 )
 
 // APISpec describes a single DSM API entry that the system client knows how
@@ -104,7 +106,7 @@ func (c *Client) callJSON(ctx context.Context, apiKey, method string, out any) e
 		return fmt.Errorf("build request: %w", err)
 	}
 	req.AddCookie(&http.Cookie{Name: "id", Value: c.sid})
-	resp, err := c.http.Do(req)
+	resp, err := redact.Do(c.http, req)
 	if err != nil {
 		return fmt.Errorf("request failed: %w", err)
 	}

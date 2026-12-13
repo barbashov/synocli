@@ -156,16 +156,16 @@ func TestRebuildDynamics(t *testing.T) {
 		wantETA  int64
 	}{
 		{"empty", nil, false, 0, 0},
-		{"single sample", []progressSample{{base, 7.10}}, false, 0, 0},
+		{"single sample", []progressSample{{operation: "pool", at: base, pct: 7.10}}, false, 0, 0},
 		{
 			// +0.5% over 1h -> 0.5%/h, 92.4% remaining -> 184.8h.
 			"steady progress",
-			[]progressSample{{base, 7.10}, {base.Add(30 * time.Minute), 7.35}, {base.Add(time.Hour), 7.60}},
+			[]progressSample{{operation: "pool", at: base, pct: 7.10}, {operation: "pool", at: base.Add(30 * time.Minute), pct: 7.35}, {operation: "pool", at: base.Add(time.Hour), pct: 7.60}},
 			true, 0.5, int64(184.8 * 3600),
 		},
-		{"no progress", []progressSample{{base, 7.10}, {base.Add(time.Hour), 7.10}}, false, 0, 0},
-		{"regressed", []progressSample{{base, 7.10}, {base.Add(time.Hour), 6.00}}, false, 0, 0},
-		{"same timestamp", []progressSample{{base, 7.10}, {base, 7.20}}, false, 0, 0},
+		{"no progress", []progressSample{{operation: "pool", at: base, pct: 7.10}, {operation: "pool", at: base.Add(time.Hour), pct: 7.10}}, false, 0, 0},
+		{"regressed", []progressSample{{operation: "pool", at: base, pct: 7.10}, {operation: "pool", at: base.Add(time.Hour), pct: 6.00}}, false, 0, 0},
+		{"same timestamp", []progressSample{{operation: "pool", at: base, pct: 7.10}, {operation: "pool", at: base, pct: 7.20}}, false, 0, 0},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -189,12 +189,12 @@ func TestRebuildDynamics(t *testing.T) {
 func TestRenderRebuildDynamics(t *testing.T) {
 	base := time.Date(2026, 8, 13, 20, 0, 0, 0, time.UTC)
 	var buf bytes.Buffer
-	renderRebuildDynamics(&buf, []progressSample{{base, 7.10}})
+	renderRebuildDynamics(&buf, []progressSample{{operation: "pool", at: base, pct: 7.10}})
 	if !strings.Contains(buf.String(), "Rebuild: 7.10%") || !strings.Contains(buf.String(), "ETA —") {
 		t.Errorf("single-sample output = %q", buf.String())
 	}
 	buf.Reset()
-	renderRebuildDynamics(&buf, []progressSample{{base, 7.10}, {base.Add(time.Hour), 7.60}})
+	renderRebuildDynamics(&buf, []progressSample{{operation: "pool", at: base, pct: 7.10}, {operation: "pool", at: base.Add(time.Hour), pct: 7.60}})
 	out := buf.String()
 	if !strings.Contains(out, "Rebuild: 7.60%") || !strings.Contains(out, "+0.50%/h") || !strings.Contains(out, "ETA ≈") {
 		t.Errorf("two-sample output = %q", out)
@@ -233,5 +233,36 @@ func TestActiveRebuildPercent(t *testing.T) {
 	}
 	if _, ok := activeRebuildPercent(&storage.LoadInfo{}); ok {
 		t.Error("empty store should have no percent")
+	}
+}
+
+func TestSampleProgressResets(t *testing.T) {
+	store := rebuildFixture()
+	now := time.Now()
+	var samples []progressSample
+	for i := range 10 {
+		samples = sampleProgress(samples, store, now.Add(time.Duration(i)*time.Second))
+	}
+	if len(samples) != 2 {
+		t.Fatal(len(samples))
+	}
+	for _, change := range []func(){
+		func() { store.StoragePools[0].ID = "other" },
+		func() { store.StoragePools[0].Progress.Step = "new" },
+		func() { store.StoragePools[0].Progress.Percent = "1" },
+	} {
+		change()
+		samples = sampleProgress(samples, store, now)
+		if len(samples) != 1 {
+			t.Fatal("history crossed operations")
+		}
+	}
+	if sampleProgress(samples, &storage.LoadInfo{}, now) != nil {
+		t.Fatal("idle history retained")
+	}
+	for _, pct := range []string{"NaN", "+Inf", "101"} {
+		if _, ok := parseProgressPercent(storage.Progress{Percent: pct}); ok {
+			t.Error(pct)
+		}
 	}
 }

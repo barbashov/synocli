@@ -56,19 +56,27 @@ func newDSAddCmd(ac *appContext) *cobra.Command {
 				}
 			}
 			return ac.withSession(cmd, joinCommand("ds", "add"), func(ctx context.Context, s *session) (any, error) {
+				resolved, err := s.dsClient.ResolveDestination(ctx, destination)
+				if err != nil {
+					return nil, err
+				}
 				var taskIDs []string
 				switch kind {
 				case downloadstation.AddInputTorrent:
-					taskIDs, err = s.dsClient.AddTorrent(ctx, input, destination)
+					taskIDs, err = s.dsClient.AddTorrent(ctx, input, resolved)
 				case downloadstation.AddInputMagnet, downloadstation.AddInputURL:
-					taskIDs, err = s.dsClient.AddURI(ctx, input, destination)
+					taskIDs, err = s.dsClient.AddURI(ctx, input, resolved)
 				default:
 					return nil, apperr.New("validation_error", "unsupported input type", 1)
 				}
 				if err != nil {
 					return nil, err
 				}
-				data := map[string]any{"kind": string(kind), "destination": destination, "task_ids": taskIDs}
+				s.markCommitted()
+				if taskIDs == nil {
+					taskIDs = []string{}
+				}
+				data := map[string]any{"kind": string(kind), "destination": resolved, "task_ids": taskIDs}
 				if kind == downloadstation.AddInputTorrent {
 					data["file"] = input
 				} else {
@@ -84,7 +92,7 @@ func newDSAddCmd(ac *appContext) *cobra.Command {
 				cmdutil.PrintKVBlock(ac.out, "Download Added", []cmdutil.KVField{
 					{Label: "Kind", Value: string(kind)},
 					{Label: inputKey, Value: input},
-					{Label: "Destination", Value: valueOrDash(destination)},
+					{Label: "Destination", Value: valueOrDash(resolved)},
 					{Label: "Task IDs", Value: joinOrDash(taskIDs)},
 				})
 				for _, tid := range taskIDs {
@@ -271,15 +279,31 @@ func newDSCleanupCmd(ac *appContext) *cobra.Command {
 					if errors.As(err, &apiErr) && len(apiErr.FailedTasks) > 0 {
 						failedTasks := make([]map[string]any, 0, len(apiErr.FailedTasks))
 						failedSet := make(map[string]struct{}, len(apiErr.FailedTasks))
+						known := make(map[string]bool, len(ids))
+						for _, id := range ids {
+							known[id] = true
+						}
+						ambiguous := false
 						failedIDs := make([]string, 0, len(apiErr.FailedTasks))
 						for _, ft := range apiErr.FailedTasks {
 							failedTasks = append(failedTasks, map[string]any{"id": ft.ID, "code": ft.Code})
-							for _, id := range normalizeFailedTaskIDs(ft.ID) {
+							individual := normalizeFailedTaskIDs(ft.ID)
+							if len(individual) == 0 {
+								ambiguous = true
+							}
+							for _, id := range individual {
+								if !known[id] {
+									ambiguous = true
+									continue
+								}
 								if _, ok := failedSet[id]; !ok {
 									failedSet[id] = struct{}{}
 									failedIDs = append(failedIDs, id)
 								}
 							}
+						}
+						if len(failedIDs) == 0 || ambiguous {
+							return nil, &apperr.Error{Code: "partial_failure", Message: "could not identify failed tasks", ExitCode: 1, Details: map[string]any{"unknown_task_ids": ids, "failed_tasks": failedTasks}, Err: err}
 						}
 						deletedIDs := make([]string, 0, len(ids))
 						for _, id := range ids {
@@ -291,7 +315,7 @@ func newDSCleanupCmd(ac *appContext) *cobra.Command {
 							"include_seeding":  cleanupIncludesSeeding(statuses),
 							"matched_count":    len(ids),
 							"deleted_count":    len(deletedIDs),
-							"failed_count":     len(failedTasks),
+							"failed_count":     len(failedIDs),
 							"matched_task_ids": ids,
 							"deleted_task_ids": deletedIDs,
 							"failed_task_ids":  failedIDs,
@@ -299,7 +323,7 @@ func newDSCleanupCmd(ac *appContext) *cobra.Command {
 							"data_kept_intact": true,
 						}
 						if !ac.opts.JSON {
-							printCleanupSummary(ac.out, statuses, len(ids), len(deletedIDs), len(failedTasks))
+							printCleanupSummary(ac.out, statuses, len(ids), len(deletedIDs), len(failedIDs))
 						}
 						return nil, &apperr.Error{
 							Code:     "partial_failure",
@@ -479,6 +503,7 @@ func printCleanupPreview(w io.Writer, tasks []downloadstation.Task, statusSet ma
 }
 
 func newDSWaitCmd(ac *appContext) *cobra.Command {
+	var digest, verifyPath string
 	var interval time.Duration
 	var maxWait time.Duration
 	cmd := &cobra.Command{
@@ -492,20 +517,46 @@ func newDSWaitCmd(ac *appContext) *cobra.Command {
 			if err := validateNonNegativeDuration("--max-wait", maxWait); err != nil {
 				return err
 			}
-			id := args[0]
-			return ac.withSession(cmd, joinCommand("ds", "wait"), func(ctx context.Context, s *session) (any, error) {
-				deadline := time.Time{}
-				if maxWait > 0 {
-					deadline = time.Now().Add(maxWait)
+			if cmd.Flags().Changed("sha256") || cmd.Flags().Changed("verify-path") {
+				if err := validateVerification(verifyPath, digest); err != nil {
+					return err
 				}
+			}
+			id := args[0]
+			var deadline time.Time
+			return ac.withSession(cmd, joinCommand("ds", "wait"), func(ctx context.Context, s *session) (any, error) {
+				if maxWait > 0 {
+					if deadline.IsZero() {
+						deadline = time.Now().Add(maxWait)
+					}
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithDeadline(ctx, deadline)
+					defer cancel()
+				}
+				var prior string
+				var since time.Time
 				for {
+					if ctx.Err() != nil {
+						return nil, taskError(id, ctx.Err())
+					}
 					task, err := s.dsClient.Get(ctx, id)
 					if err != nil {
-						return nil, err
+						return nil, taskError(id, err)
 					}
 					n := downloadstation.NormalizeStatus(task.Status)
 					if downloadstation.IsTerminalSuccess(n) {
 						data := map[string]any{"task": downloadstation.MapTask(*task), "result": "success"}
+						if digest != "" {
+							actual, err := verifyDownload(ctx, s.fsClient, downloadstation.DestinationOf(*task), verifyPath, digest)
+							if err != nil {
+								return nil, taskError(id, err)
+							}
+							data["sha256"] = actual
+							data["verified_path"] = verifyPath
+							if !ac.opts.JSON {
+								cmdutil.PrintKVBlock(ac.out, "Verified", []cmdutil.KVField{{Label: "File", Value: verifyPath}, {Label: "SHA-256", Value: actual}})
+							}
+						}
 						if ac.opts.JSON {
 							return data, nil
 						}
@@ -517,15 +568,19 @@ func newDSWaitCmd(ac *appContext) *cobra.Command {
 						})
 						return nil, nil
 					}
-					if downloadstation.IsTerminalFailure(n) {
-						return nil, &apperr.Error{Code: "task_failed", Message: fmt.Sprintf("task %s failed with status %s", id, task.Status), ExitCode: 4}
+					// DS2 can report transient numeric failures while starting a task.
+					if prior != task.Status {
+						prior = task.Status
+						since = time.Now()
 					}
-					if !deadline.IsZero() && time.Now().After(deadline) {
-						return nil, &apperr.Error{Code: "timeout", Message: fmt.Sprintf("timeout waiting for task %s", id), ExitCode: 5}
+					_, numeric := downloadstation.StatusCode(task.Status)
+					if downloadstation.IsTerminalFailure(n) && (!numeric || time.Since(since) >= 5*time.Second) {
+						return nil, &apperr.Error{Code: "task_failed", Message: fmt.Sprintf("task %s failed with status %s", id, task.Status), ExitCode: 4, Details: map[string]any{"task_id": id, "status": task.Status}}
 					}
+
 					select {
 					case <-ctx.Done():
-						return nil, ctx.Err()
+						return nil, taskError(id, ctx.Err())
 					case <-time.After(interval):
 					}
 				}
@@ -533,6 +588,8 @@ func newDSWaitCmd(ac *appContext) *cobra.Command {
 		},
 	}
 	cmd.Flags().DurationVar(&interval, "interval", 2*time.Second, "Polling interval")
+	cmd.Flags().StringVar(&digest, "sha256", "", "Expected SHA-256 of one file (requires --verify-path)")
+	cmd.Flags().StringVar(&verifyPath, "verify-path", "", "Absolute File Station path under the task destination (requires --sha256)")
 	cmd.Flags().DurationVar(&maxWait, "max-wait", 0, "Maximum wait duration (0 means unlimited)")
 	return cmd
 }

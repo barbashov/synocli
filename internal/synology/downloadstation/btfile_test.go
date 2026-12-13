@@ -221,7 +221,7 @@ func TestSetBTFileWantedChunksLargeIndexList(t *testing.T) {
 		// crude count of indices in this request's array
 		start := strings.Index(q, "index=[")
 		if start >= 0 {
-			arr := q[start+len("index=[") :]
+			arr := q[start+len("index=["):]
 			if end := strings.Index(arr, "]"); end >= 0 {
 				arr = arr[:end]
 				if arr != "" {

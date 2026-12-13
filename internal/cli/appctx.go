@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"synocli/internal/config"
-	"synocli/internal/synology/auth"
+	"synocli/internal/synology/apiinfo"
 	"synocli/internal/synology/downloadstation"
 	"synocli/internal/synology/filestation"
 	"synocli/internal/synology/storage"
@@ -14,16 +14,17 @@ import (
 )
 
 type appContext struct {
-	opts  config.GlobalOptions
-	stdin io.Reader
-	out   io.Writer
-	err   io.Writer
+	watchJSON bool
+	opts      config.GlobalOptions
+	stdin     io.Reader
+	out       io.Writer
+	err       io.Writer
 }
 
 type session struct {
 	endpoint      string
 	start         time.Time
-	authClient    *auth.Client
+	entries       map[string]apiinfo.Entry
 	dsClient      *downloadstation.Client
 	fsClient      *filestation.Client
 	sysClient     *system.Client

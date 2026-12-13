@@ -9,7 +9,8 @@ WORKDIR /build
 COPY go.mod go.sum ./
 RUN go mod download
 
-COPY . .
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
 RUN CGO_ENABLED=0 go build \
     -ldflags "-X 'synocli/internal/cli.buildVersion=${VERSION}' -X 'synocli/internal/cli.buildCommit=${COMMIT}' -X 'synocli/internal/cli.buildDate=${BUILD_DATE}'" \
     -o synocli ./cmd/synocli

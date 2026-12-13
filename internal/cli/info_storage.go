@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -65,9 +66,7 @@ func watchStorage(ctx context.Context, ac *appContext, s *session, interval time
 			return err
 		}
 		now := time.Now()
-		if pct, ok := activeRebuildPercent(store); ok {
-			*samples = append(*samples, progressSample{at: now, pct: pct})
-		}
+		*samples = sampleProgress(*samples, store, now)
 		if ac.opts.JSON {
 			env := output.NewEnvelope(true, joinCommand("info", "storage"), s.endpoint, s.start)
 			env.Meta.APIVersion = s.apiVersions
@@ -104,8 +103,9 @@ func watchStorage(ctx context.Context, ac *appContext, s *session, interval time
 
 // progressSample is one (time, percent) observation of an active rebuild.
 type progressSample struct {
-	at  time.Time
-	pct float64
+	operation string
+	at        time.Time
+	pct       float64
 }
 
 // rebuildDynamics derives the average rate (%/hour) and remaining time from
@@ -146,17 +146,33 @@ func renderRebuildDynamics(w io.Writer, samples []progressSample) {
 // activeRebuildPercent returns the progress percent of the first pool (or
 // volume) with a running background action.
 func activeRebuildPercent(store *storage.LoadInfo) (float64, bool) {
+	_, pct, ok := activeOperation(store)
+	return pct, ok
+}
+func activeOperation(store *storage.LoadInfo) (string, float64, bool) {
 	for _, p := range store.StoragePools {
 		if pct, ok := parseProgressPercent(p.Progress); ok {
-			return pct, true
+			return "pool/" + p.ID + "/" + p.Status + "/" + p.Progress.Step, pct, true
 		}
 	}
 	for _, v := range store.Volumes {
 		if pct, ok := parseProgressPercent(v.Progress); ok {
-			return pct, true
+			return "volume/" + v.ID + "/" + v.Status + "/" + v.Progress.Step, pct, true
 		}
 	}
-	return 0, false
+	return "", 0, false
+}
+
+func sampleProgress(samples []progressSample, store *storage.LoadInfo, now time.Time) []progressSample {
+	op, pct, ok := activeOperation(store)
+	if !ok {
+		return nil
+	}
+	point := progressSample{operation: op, at: now, pct: pct}
+	if len(samples) == 0 || samples[0].operation != op || samples[len(samples)-1].pct > pct {
+		return []progressSample{point}
+	}
+	return append(samples[:1], point)
 }
 
 func storageActioning(store *storage.LoadInfo) bool {
@@ -181,7 +197,7 @@ func parseProgressPercent(p storage.Progress) (float64, bool) {
 		return 0, false
 	}
 	v, err := strconv.ParseFloat(s, 64)
-	if err != nil || v < 0 {
+	if err != nil || math.IsNaN(v) || v > 100 || v < 0 {
 		return 0, false
 	}
 	return v, true

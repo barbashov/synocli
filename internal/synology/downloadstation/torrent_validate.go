@@ -2,12 +2,20 @@ package downloadstation
 
 import (
 	"fmt"
-	"os"
+	"io"
 	"strconv"
 )
 
 func ValidateTorrentFile(path string) error {
-	data, err := os.ReadFile(path)
+	f, _, err := openAndStatTorrent(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, maxTorrentSize+1))
+	if len(data) > maxTorrentSize {
+		return fmt.Errorf("torrent exceeds 16 MiB")
+	}
 	if err != nil {
 		return fmt.Errorf("read torrent file: %w", err)
 	}

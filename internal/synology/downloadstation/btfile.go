@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+
+	"synocli/internal/redact"
 )
 
 // SYNO.DownloadStation2.Task.BT.File exposes the per-file view of a multi-file
@@ -97,6 +99,9 @@ func (c *Client) setBTFileField(ctx context.Context, taskID string, indices []in
 		if err := c.doBTFileRequest(ctx, vals, nil); err != nil {
 			return err
 		}
+		if c.OnBTChange != nil {
+			c.OnBTChange(field, value, chunk)
+		}
 	}
 	return nil
 }
@@ -128,13 +133,17 @@ func (c *Client) btFileBaseValues(method string) url.Values {
 }
 
 func (c *Client) doBTFileRequest(ctx context.Context, vals url.Values, out any) error {
-	u := c.endpoint + btFilePath + "?" + vals.Encode()
+	path, err := c.apiPath(btFileAPIName, btFilePath, btFileVersion)
+	if err != nil {
+		return err
+	}
+	u := c.endpoint + path + "?" + vals.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return fmt.Errorf("build request: %w", err)
 	}
 	req.AddCookie(&http.Cookie{Name: "id", Value: c.sid})
-	resp, err := c.http.Do(req)
+	resp, err := redact.Do(c.http, req)
 	if err != nil {
 		return fmt.Errorf("request failed: %w", err)
 	}

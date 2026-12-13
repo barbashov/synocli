@@ -14,6 +14,10 @@ import (
 )
 
 func toAppError(err error) error {
+	var app *apperr.Error
+	if errors.As(err, &app) {
+		return err
+	}
 	var dsErr *downloadstation.APIError
 	if errors.As(err, &dsErr) {
 		code := "synology_error"
@@ -59,6 +63,9 @@ func toAppError(err error) error {
 		details := map[string]any{
 			"synology_code": code,
 		}
+		if len(fsErr.Failures) > 0 {
+			details["failures"] = fsErr.Failures
+		}
 		if fsErr.Path != "" {
 			details["path"] = fsErr.Path
 		}
@@ -93,10 +100,7 @@ func toAppError(err error) error {
 			Err:      err,
 		}
 	}
-	var app *apperr.Error
-	if errors.As(err, &app) {
-		return err
-	}
+
 	if errors.Is(err, context.DeadlineExceeded) {
 		return apperr.Wrap("timeout", "command timed out", 5, err)
 	}
@@ -113,7 +117,11 @@ func (a *appContext) outputError(commandName, endpoint string, start time.Time, 
 		Message: err.Error(),
 		Details: apperr.Details(err),
 	}
-	if writeErr := output.WriteJSON(a.out, env); writeErr != nil {
+	write := output.WriteJSON
+	if a.watchJSON {
+		write = output.WriteJSONLine
+	}
+	if writeErr := write(a.out, env); writeErr != nil {
 		return err
 	}
 	return &jsonOutputHandledError{err: err}

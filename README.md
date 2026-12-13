@@ -1,7 +1,7 @@
 # synocli
 
 `synocli` is a CLI for Synology DSM WebAPI.
-It currently focuses on Download Station (`ds`) and File Station (`fs`) workflows.
+It currently focuses on Download Station (`ds`) and File Station (`fs`) workflows. Use `info` for system, disk and storage health.
 
 ## Quick Start
 
@@ -23,7 +23,7 @@ make build
 Or run via Docker using the pre-built image:
 
 ```bash
-docker run --rm ghcr.io/ivbarbashov/synocli:latest --help
+docker run --rm ghcr.io/barbashov/synocli:latest --help
 ```
 
 Pass credentials and options as you would with the native binary:
@@ -31,7 +31,7 @@ Pass credentials and options as you would with the native binary:
 ```bash
 docker run --rm \
   -v "$HOME/.synocli:/root/.synocli:ro" \
-  ghcr.io/ivbarbashov/synocli:latest --endpoint https://192.168.0.1:5001 ds list
+  ghcr.io/barbashov/synocli:latest ds list
 ```
 
 To build the image locally instead:
@@ -58,7 +58,8 @@ password=secret
 First connectivity check:
 
 ```bash
-./bin/synocli auth ping
+chmod 600 "$CREDS"
+./bin/synocli --endpoint "$ENDPOINT" --credentials-file "$CREDS" auth ping
 ```
 
 ## Authentication
@@ -76,11 +77,12 @@ Credentials:
 Initialize local config quickly:
 
 ```bash
-./bin/synocli cli-config init --endpoint "$ENDPOINT" --user admin --password secret --insecure-tls
+./bin/synocli cli-config init --endpoint "$ENDPOINT" --credentials-file "$CREDS" --reuse-session
 ./bin/synocli cli-config show
 ```
 
-Config file permissions should be `0600`.
+Keep config and credentials at `0600`. Use `--insecure-tls` only for a trusted endpoint when certificate verification is unavailable. An endpoint override for another NAS requires explicit credentials. A user override never inherits the saved password. Session and update caches are stored under `.synocli-state/<config-name>/` beside the config.
+Use `--credentials-file` for DSM and `--archive-password-stdin` for encrypted archives. On `fs compress` and `fs extract`, `--password` is the deprecated archive alias.
 
 ## Common Workflows
 
@@ -89,18 +91,22 @@ Download Station:
 ```bash
 ./bin/synocli ds list
 ./bin/synocli ds add "https://example.com/file.iso"
-./bin/synocli ds delete dbid_1
-./bin/synocli ds cleanup -y
+./bin/synocli ds wait "$TASK_ID" --max-wait 5m
 ```
 
 File Station:
 
 ```bash
 ./bin/synocli fs shares
-./bin/synocli fs ls /volume1
-./bin/synocli fs cp /volume1/a.txt --to /volume1/archive
-./bin/synocli fs delete /volume1/archive/old -r
+./bin/synocli fs ls /Data
+./bin/synocli fs copy /Data/a.txt --to /Data/archive --async
+./bin/synocli fs copy status "$TASK_ID"
+./bin/synocli info storage --watch
 ```
+
+Choose a share from `fs shares`. File Station uses absolute paths. Download Station takes a share-relative destination such as `--to Data/inbox`. Check the returned `task_ids` before taking further action. A finished task does not verify the downloaded bytes. To compare a trusted digest, use `synocli ds wait "$TASK_ID" --verify-path /Data/inbox/file.iso --sha256 "$EXPECTED_SHA256"`. This streams one file under the task destination through File Station. A mismatch returns `checksum_mismatch` and exit 4. No files are modified by verification.
+
+Use the returned `task_id` with `fs copy`, `fs move` or `fs delete` followed by `status` or `stop`. Some DSM versions consume completed status on the first read. `--timeout` bounds transfer inactivity. `--max-wait` bounds task polling.
 
 ## Command Discovery
 
@@ -117,17 +123,20 @@ Use CLI help for full command reference:
 
 - Versioning follows SemVer using annotated git tags: `vX.Y.Z`.
 - See `CHANGELOG.md` for release history and agent-facing change summaries.
-- Release checks and tagging:
+- Release checks use Ruby with YAML and Date. Tagging requires a clean branch synced with its upstream.
 
 ```bash
-make release-check
-make release VERSION=v0.1.0
+# After updating CHANGELOG.md, testing and committing on main
+make release-check VERSION=v0.6.0
+git push origin main
+make release VERSION=v0.6.0
+git push origin v0.6.0
 ```
 
 - Build release archives locally (linux/macos/windows for amd64/arm64) with checksums:
 
 ```bash
-make build-release VERSION=v0.1.0
+make build-release VERSION=v0.6.0
 ```
 
 - Pushing a `vX.Y.Z` tag creates a GitHub Release and uploads all platform archives plus `SHA256SUMS`.
@@ -152,27 +161,24 @@ synocli --no-update-check <command> ...
 Human mode (default):
 
 - Tables and key-value summaries.
-- TTY watch commands (`ds watch`, `fs watch ...`) refresh in place.
+- TTY watch commands (`ds list --watch`, `fs tasks --watch`) refresh in place.
 
 JSON mode (`--json`):
 
 - Non-watch commands return one envelope with `ok`, `command`, `data`, `error`, `meta`.
-- Watch commands stream JSONL snapshots (one envelope per tick).
+- Watch commands stream JSONL snapshots (one envelope per tick, including a final error when applicable).
+
+Exit codes are 1 for general or validation errors, 2 for rejected credentials, 3 for missing DS tasks, 4 for failed tasks and 5 for timeouts. Check `error.details` for task IDs and partial progress before retrying. Inspect each `data.files[].code` on mixed `fs get` results.
 
 ## Testing
 
-Unit tests:
-
 ```bash
 make test
+make lint
+make build
+python3 -m pip install -r tests_e2e/requirements.txt
+python3 -m unittest discover tests_offline
+python3 -m pytest --collect-only tests_e2e
 ```
 
-Manual E2E scripts:
-
-- `tests_e2e/filestation.sh`
-- `tests_e2e/downloadstation.sh`
-
-> Caution
-> E2E scripts operate on a real DSM target. They can create/delete Download Station tasks,
-> create/delete real files/folders, and download external fixtures.
-> Run them only against disposable test data or a dedicated test NAS.
+[Live pytest instructions](tests_e2e/README.md) cover read-only checks, isolated writes and optional external and global-setting tests. CI runs only offline tests.

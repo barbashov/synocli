@@ -34,17 +34,35 @@ func (c *Client) Exists(ctx context.Context, remotePath string) (exists, isDir b
 	if code, ok := Int64FromAny(files[0]["code"]); ok && code == 408 {
 		return false, false, nil
 	}
-	dir := false
-	if v, ok := files[0]["isdir"].(bool); ok {
-		dir = v
-	} else if v, ok := files[0]["isdir"].(string); ok {
-		dir = v == "true" || v == "1"
+	dir, err := fileType(files[0])
+	return true, dir, err
+}
+
+func fileType(file map[string]any) (bool, error) {
+	if v, ok := file["code"]; ok {
+		code, valid := Int64FromAny(v)
+		if !valid {
+			return false, apperr.New("validation_error", "invalid file status", 1)
+		}
+		if code != 0 {
+			return false, &APIError{Code: int(code), Path: ValueFromMap(file, "path")}
+		}
 	}
-	return true, dir, nil
+	switch file["isdir"] {
+	case true, "true", "1":
+		return true, nil
+	case false, "false", "0":
+		return false, nil
+	}
+	return false, apperr.New("validation_error", "file type unknown", 1)
 }
 
 // EnsureDir creates dir (and all parents) on the remote if it does not already exist.
 func (c *Client) EnsureDir(ctx context.Context, dir string) error {
+	return c.ensureDir(ctx, dir, true)
+}
+
+func (c *Client) ensureDir(ctx context.Context, dir string, parents bool) error {
 	if dir == "" || dir == "/" {
 		return nil
 	}
@@ -64,16 +82,25 @@ func (c *Client) EnsureDir(ctx context.Context, dir string) error {
 	if err != nil {
 		return err
 	}
-	return c.Call(ctx, APICreateFolder, "create", url.Values{
+	err = c.Call(ctx, APICreateFolder, "create", url.Values{
 		"folder_path":  {parent},
 		"name":         {nameJSON},
-		"force_parent": {"true"},
+		"force_parent": {fmt.Sprint(parents)},
 	}, nil)
+	if err == nil && c.OnMutation != nil {
+		c.OnMutation()
+	}
+	return err
 }
 
 // EnsureDeleteSafety returns an error if any of the given paths is a directory
 // and recursive is false.
 func (c *Client) EnsureDeleteSafety(ctx context.Context, paths []string, recursive bool) error {
+	for _, p := range paths {
+		if !path.IsAbs(p) || path.Clean(p) == "/" || path.Clean(p) != p {
+			return apperr.New("validation_error", "delete requires an absolute non-root path", 1)
+		}
+	}
 	if recursive {
 		return nil
 	}
@@ -85,8 +112,19 @@ func (c *Client) EnsureDeleteSafety(ctx context.Context, paths []string, recursi
 	if err := c.Call(ctx, APIList, "getinfo", url.Values{"path": {j}, "additional": {`["type"]`}}, &out); err != nil {
 		return err
 	}
-	for _, file := range MapSliceAny(out["files"]) {
-		if isDir, ok := file["isdir"].(bool); ok && isDir {
+	files := MapSliceAny(out["files"])
+	if len(files) != len(paths) {
+		return apperr.New("validation_error", "could not verify all paths", 1)
+	}
+	for i, file := range files {
+		if p, ok := file["path"].(string); !ok || p != paths[i] {
+			return apperr.New("validation_error", "unexpected path in getinfo", 1)
+		}
+		isDir, err := fileType(file)
+		if err != nil {
+			return err
+		}
+		if isDir {
 			return apperr.New("validation_error", "directory deletion requires --recursive/-r", 1)
 		}
 	}

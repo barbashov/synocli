@@ -25,7 +25,7 @@ func (c *Client) doGETAction(ctx context.Context, vals url.Values) error {
 	if sid := vals.Get("_sid"); sid != "" {
 		req.AddCookie(&http.Cookie{Name: "id", Value: sid})
 	}
-	resp, err := c.http.Do(req)
+	resp, err := redact.Do(c.http, req)
 	if err != nil {
 		return fmt.Errorf("request failed: %w", redact.Error(err))
 	}
@@ -42,7 +42,7 @@ func (c *Client) doGETCreateToPath(ctx context.Context, path string, vals url.Va
 	if sid := vals.Get("_sid"); sid != "" {
 		req.AddCookie(&http.Cookie{Name: "id", Value: sid})
 	}
-	resp, err := c.http.Do(req)
+	resp, err := redact.Do(c.http, req)
 	if err != nil {
 		return nil, nil, fmt.Errorf("request failed: %w", redact.Error(err))
 	}
@@ -59,7 +59,7 @@ func (c *Client) doGETToPath(ctx context.Context, path string, vals url.Values, 
 	if sid := vals.Get("_sid"); sid != "" {
 		req.AddCookie(&http.Cookie{Name: "id", Value: sid})
 	}
-	resp, err := c.http.Do(req)
+	resp, err := redact.Do(c.http, req)
 	if err != nil {
 		return fmt.Errorf("request failed: %w", redact.Error(err))
 	}

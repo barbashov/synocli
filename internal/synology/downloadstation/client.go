@@ -6,9 +6,15 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"synocli/internal/apperr"
+	"synocli/internal/synology/apiinfo"
 )
 
 type Client struct {
+	Discovery  map[string]apiinfo.Entry
+	OnBTChange func(field, value string, indices []int64)
+
 	endpoint string
 	path     string
 	version  int
@@ -81,4 +87,15 @@ func (c *Client) isDS2() bool {
 
 func isDS2API(apiName string) bool {
 	return strings.HasPrefix(apiName, "SYNO.DownloadStation2.")
+}
+
+func (c *Client) apiPath(name, fallback string, version int) (string, error) {
+	if c.Discovery == nil {
+		return fallback, nil
+	}
+	e, ok := c.Discovery[name]
+	if !ok || e.MinVersion > version || e.MaxVersion < version || e.Path == "" {
+		return "", apperr.New("unsupported_api", fmt.Sprintf("%s version %d unavailable", name, version), 1)
+	}
+	return "/webapi/" + strings.TrimPrefix(e.Path, "/webapi/"), nil
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -37,7 +38,7 @@ func (a *appContext) withSession(cmd *cobra.Command, commandName string, fn func
 	}
 	u, err := config.ValidateEndpoint(runOpts.Endpoint)
 	if err != nil {
-		return a.outputError(commandName, runOpts.Endpoint, start, apperr.Wrap("validation_error", "invalid endpoint", 1, err))
+		return a.outputError(commandName, "", start, apperr.Wrap("validation_error", "invalid endpoint", 1, err))
 	}
 
 	hc, err := httpclient.New(httpclient.Options{InsecureTLS: runOpts.InsecureTLS, Timeout: runOpts.Timeout, Debug: runOpts.Debug, DebugOut: a.err})
@@ -50,13 +51,22 @@ func (a *appContext) withSession(cmd *cobra.Command, commandName string, fn func
 	if err != nil {
 		// A silent fallback here would degrade every command to default API
 		// paths/versions; surface the connectivity problem instead.
+		if errors.Is(err, context.DeadlineExceeded) {
+			return a.outputError(commandName, u.String(), start, toAppError(err))
+		}
 		return a.outputError(commandName, u.String(), start, apperr.Wrap("connection_error", "discover DSM APIs", 1, err))
 	}
 	authPath, authVersion := apiinfo.Select(entries, "SYNO.API.Auth", "/webapi/auth.cgi", 6)
 	authVersion = clampVersion(authVersion, 6)
+	if entries["SYNO.API.Auth"].MinVersion > authVersion {
+		return a.outputError(commandName, u.String(), start, apperr.New("unsupported_api", "compatible DSM auth API unavailable", 1))
+	}
 
 	dsAPIName, dsPath, dsVersion := selectDownloadStationAPIs(entries)
-	dsVersion = clampVersion(dsVersion, 3)
+	if strings.HasPrefix(commandName, "ds ") && dsVersion == 0 {
+		return a.outputError(commandName, u.String(), start, apperr.New("unsupported_api", "compatible Download Station Task API unavailable", 1))
+	}
+
 	if runOpts.Debug {
 		_, _ = fmt.Fprintf(a.err, "[debug] selected task api=%s path=%s version=%d\n", dsAPIName, dsPath, dsVersion)
 	}
@@ -80,7 +90,9 @@ func (a *appContext) withSession(cmd *cobra.Command, commandName string, fn func
 	logoutSID := ""
 	defer func() {
 		if logoutSID != "" {
-			_ = authClient.Logout(context.Background(), logoutSID, synologySession)
+			logoutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = authClient.Logout(logoutCtx, logoutSID, synologySession)
 		}
 	}()
 
@@ -98,7 +110,19 @@ func (a *appContext) withSession(cmd *cobra.Command, commandName string, fn func
 		}
 		newSID, loginErr := authClient.Login(ctx, runOpts.User, runOpts.Password, synologySession)
 		if loginErr != nil {
-			return "", a.outputError(commandName, u.String(), start, apperr.Wrap("auth_failed", "authentication failed", 2, loginErr))
+			var denied *auth.ErrorResponse
+			reason := apperr.Wrap("connection_error", "login request failed", 1, loginErr)
+			switch {
+			case errors.As(loginErr, &denied) && denied.Code >= 400 && denied.Code < 500:
+				reason = apperr.Wrap("auth_failed", "authentication failed", 2, loginErr)
+				reason.Details = map[string]any{"synology_code": denied.Code}
+			case denied != nil:
+				reason = apperr.Wrap("synology_error", "DSM rejected login request", 1, loginErr)
+				reason.Details = map[string]any{"synology_code": denied.Code}
+			case errors.Is(loginErr, context.DeadlineExceeded):
+				reason = apperr.Wrap("timeout", "login timed out", 5, loginErr)
+			}
+			return "", a.outputError(commandName, u.String(), start, reason)
 		}
 		if runOpts.ReuseSession {
 			newSession := config.Session{SID: newSID, Endpoint: u.String(), User: runOpts.User}
@@ -140,6 +164,11 @@ func (a *appContext) withSession(cmd *cobra.Command, commandName string, fn func
 		}
 	}
 
+	cachedLogin := sid != ""
+	if cachedLogin && (commandName == "auth ping" || commandName == "auth whoami") && (runOpts.PasswordStdin || cmd.Flags().Changed("password") || runOpts.CredentialsFile != "") {
+		sid = ""
+		cachedLogin = false
+	}
 	if sid == "" {
 		var err error
 		sid, err = loginAndSave()
@@ -155,6 +184,7 @@ func (a *appContext) withSession(cmd *cobra.Command, commandName string, fn func
 		if err != nil {
 			return nil, apperr.Wrap("internal_error", "initialize download station client", 1, err)
 		}
+		dsClient.Discovery = entries
 		fsClient, err := filestation.NewClient(u.String(), id, hc, fsAPIs)
 		if err != nil {
 			return nil, apperr.Wrap("internal_error", "initialize file station client", 1, err)
@@ -170,13 +200,25 @@ func (a *appContext) withSession(cmd *cobra.Command, commandName string, fn func
 		lastSess = &session{
 			endpoint:      u.String(),
 			start:         start,
-			authClient:    authClient,
+			entries:       entries,
 			dsClient:      dsClient,
 			fsClient:      fsClient,
 			sysClient:     sysClient,
 			storageClient: storageClient,
 			apiVersions:   apiVersions,
 		}
+		if cachedLogin && (commandName == "auth ping" || commandName == "auth whoami") {
+			cachedLogin = false
+			// Public API discovery cannot establish whether a cached SID is valid.
+			if _, ok := entries["SYNO.FileStation.List"]; ok {
+				if err := fsClient.Call(ctx, filestation.APIList, "list_share", makeValues("limit", "1"), nil); err != nil {
+					return nil, err
+				}
+			} else if _, err := sysClient.GetSystemInfo(ctx); err != nil {
+				return nil, err
+			}
+		}
+		lastSess.fsClient.OnMutation = lastSess.markCommitted
 		return fn(ctx, lastSess)
 	}
 
@@ -251,11 +293,9 @@ func clampVersion(version, maxSupported int) int {
 }
 
 func selectDownloadStationAPIs(entries map[string]apiinfo.Entry) (taskName, taskPath string, taskVersion int) {
-	taskName, taskPath, taskVersion = "SYNO.DownloadStation.Task", "/webapi/DownloadStation/task.cgi", 1
 	type candidate struct {
 		name   string
 		path   string
-		min    int
 		max    int
 		suffix int
 	}
@@ -266,7 +306,17 @@ func selectDownloadStationAPIs(entries map[string]apiinfo.Entry) (taskName, task
 			if m[1] != "" {
 				_, _ = fmt.Sscanf(m[1], "%d", &suffix)
 			}
-			taskCandidates = append(taskCandidates, candidate{name: name, path: "/webapi/" + entry.Path, min: entry.MinVersion, max: entry.MaxVersion, suffix: suffix})
+			supported := 3
+			if suffix == 2 {
+				supported = 2
+			} else if suffix != 0 {
+				continue
+			}
+			entry.MaxVersion = min(entry.MaxVersion, supported)
+			if entry.MinVersion > entry.MaxVersion || entry.MaxVersion <= 0 || entry.Path == "" {
+				continue
+			}
+			taskCandidates = append(taskCandidates, candidate{name: name, path: "/webapi/" + entry.Path, max: entry.MaxVersion, suffix: suffix})
 		}
 	}
 	sort.Slice(taskCandidates, func(i, j int) bool {
@@ -309,6 +359,9 @@ func selectFileStationAPIs(entries map[string]apiinfo.Entry) map[string]filestat
 	for _, item := range catalog {
 		path, version := apiinfo.Select(entries, item.apiName, "/webapi/entry.cgi", item.fallbackVer)
 		version = clampVersion(version, item.maxSupported)
+		if entries[item.apiName].MinVersion > version {
+			version = -1
+		}
 		out[item.key] = filestation.APISpec{Name: item.apiName, Path: path, Version: version}
 	}
 	return out

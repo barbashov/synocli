@@ -11,20 +11,32 @@ import (
 
 // WaitTask polls apiKey/status until the task reports finished or the deadline is exceeded.
 func (c *Client) WaitTask(ctx context.Context, apiKey, taskID string, interval, maxWait time.Duration) (map[string]any, error) {
-	deadline := time.Time{}
+	return c.wait(ctx, apiKey, "status", url.Values{"taskid": {taskID}}, interval, maxWait)
+}
+
+func (c *Client) WaitSearch(ctx context.Context, taskID string, interval, maxWait time.Duration) (map[string]any, error) {
+	return c.wait(ctx, APISearch, "list", url.Values{"taskid": {taskID}, "offset": {"0"}, "limit": {"0"}}, interval, maxWait)
+}
+
+func (c *Client) wait(ctx context.Context, key, method string, params url.Values, interval, maxWait time.Duration) (map[string]any, error) {
 	if maxWait > 0 {
-		deadline = time.Now().Add(maxWait)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, maxWait)
+		defer cancel()
 	}
 	for {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		var out map[string]any
-		if err := c.Call(ctx, apiKey, "status", url.Values{"taskid": {taskID}}, &out); err != nil {
+		if err := c.Call(ctx, key, method, params, &out); err != nil {
+			return nil, err
+		}
+		if err := TaskFailure(out); err != nil {
 			return nil, err
 		}
 		if isFinished(out) {
 			return out, nil
-		}
-		if !deadline.IsZero() && time.Now().After(deadline) {
-			return nil, apperr.New("timeout", "timeout waiting for task", 5)
 		}
 		select {
 		case <-ctx.Done():
@@ -34,31 +46,33 @@ func (c *Client) WaitTask(ctx context.Context, apiKey, taskID string, interval, 
 	}
 }
 
-// WaitSearch polls the search task until it reports finished or the deadline is exceeded.
-func (c *Client) WaitSearch(ctx context.Context, taskID string, interval, maxWait time.Duration) (map[string]any, error) {
-	deadline := time.Time{}
-	if maxWait > 0 {
-		deadline = time.Now().Add(maxWait)
+func TaskFailure(out map[string]any) error {
+	status, _ := out["status"].(string)
+	failed, _ := out["failed"].(bool)
+	value := out["error"]
+	if nested, ok := value.(map[string]any); ok {
+		value = nested["code"]
 	}
-	for {
-		var out map[string]any
-		// limit=0 means "all results" per DSM convention; never cap the snapshot
-		// returned for a non-async search (matches the `fs search results` command).
-		if err := c.Call(ctx, APISearch, "list", url.Values{"taskid": {taskID}, "offset": {"0"}, "limit": {"0"}}, &out); err != nil {
-			return nil, err
-		}
-		if isFinished(out) {
-			return out, nil
-		}
-		if !deadline.IsZero() && time.Now().After(deadline) {
-			return nil, apperr.New("timeout", "timeout waiting for search", 5)
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(interval):
-		}
+	code, _ := Int64FromAny(value)
+	switch strings.ToLower(status) {
+	case "failed", "error", "cancelled", "canceled", "stopped", "aborted", "failure", "terminated", "interrupted":
+		failed = true
 	}
+	if flag, ok := out["success"].(bool); ok && !flag {
+		failed = true
+	}
+	if text, ok := value.(string); ok && text != "" && text != "0" && text != "false" {
+		failed = true
+	}
+	if failures, ok := out["errors"].([]any); ok && len(failures) > 0 {
+		failed = true
+	}
+	if code != 0 || failed || value == true {
+		e := apperr.New("task_failed", "File Station task failed", 4)
+		e.Details = map[string]any{"status": status, "synology_code": code}
+		return e
+	}
+	return nil
 }
 
 func isFinished(out map[string]any) bool {

@@ -18,6 +18,8 @@ type Client struct {
 	HTTP     *http.Client
 }
 
+func (e *ErrorResponse) Error() string { return fmt.Sprintf("auth failed with code %d", e.Code) }
+
 type ErrorResponse struct {
 	Code int `json:"code"`
 }
@@ -50,7 +52,7 @@ func (c *Client) Login(ctx context.Context, user, password, session string) (str
 	if err != nil {
 		return "", fmt.Errorf("build login request: %w", err)
 	}
-	resp, err := c.HTTP.Do(req)
+	resp, err := redact.Do(c.HTTP, req)
 	if err != nil {
 		return "", fmt.Errorf("login request failed: %w", redact.Error(err))
 	}
@@ -64,7 +66,7 @@ func (c *Client) Login(ctx context.Context, user, password, session string) (str
 		if out.Error != nil {
 			code = out.Error.Code
 		}
-		return "", fmt.Errorf("auth failed with code %d", code)
+		return "", &ErrorResponse{Code: code}
 	}
 	if out.Data.SID == "" {
 		return "", fmt.Errorf("auth succeeded but sid missing")
@@ -86,7 +88,7 @@ func (c *Client) Logout(ctx context.Context, sid, session string) error {
 	if err != nil {
 		return err
 	}
-	resp, err := c.HTTP.Do(req)
+	resp, err := redact.Do(c.HTTP, req)
 	if err != nil {
 		return redact.Error(err)
 	}

@@ -2,11 +2,24 @@ package redact
 
 import (
 	"errors"
+	"net/http"
 	"net/url"
 	"strings"
 )
 
+// Do is the DSM HTTP boundary. net/http adds the full request URL to
+// transport errors, after RoundTrip returns.
+func Do(client *http.Client, req *http.Request) (*http.Response, error) {
+	resp, err := client.Do(req)
+	return resp, Error(err)
+}
+
 var secretKeys = map[string]struct{}{
+	"url":           {},
+	"uri":           {},
+	"tracker":       {},
+	"magnet":        {},
+	"x-api-key":     {},
 	"password":      {},
 	"passwd":        {},
 	"passphrase":    {},
@@ -53,7 +66,7 @@ func HeaderValue(key, value string) string {
 		return "<redacted>"
 	}
 	// Catch custom auth-bearing headers (e.g. X-SYNO-TOKEN, X-Api-Key).
-	if strings.Contains(lower, "token") || strings.Contains(lower, "auth") || strings.Contains(lower, "secret") {
+	if isSecretKey(lower) || strings.Contains(lower, "token") || strings.Contains(lower, "auth") || strings.Contains(lower, "secret") {
 		return "<redacted>"
 	}
 	return value

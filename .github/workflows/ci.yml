@@ -13,8 +13,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            test "$(git cat-file -t "$GITHUB_REF")" = tag
+            test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$(git rev-parse HEAD)"
             make release-check VERSION="${GITHUB_REF_NAME}"
           else
             make release-check
@@ -40,9 +44,15 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version: "1.26"
-      - run: go test ./...
+      - run: test -z "$(gofmt -l cmd internal)"
+      - run: go test -race ./...
+      - run: make build
+      - run: python3 -m pip install -r tests_e2e/requirements.txt
+      - run: python3 -m unittest discover tests_offline
+      - run: python3 -m pytest --collect-only tests_e2e
 
   docker:
+    needs: [release-check, lint, test]
     name: Docker Build & Push
     runs-on: ubuntu-latest
     permissions:
@@ -135,7 +145,9 @@ jobs:
       - name: Generate checksums
         run: |
           cd dist
+          test "$(find . -type f -name 'synocli_*' -size +0c | wc -l)" -eq 6
           sha256sum synocli_* > SHA256SUMS
+          sha256sum -c SHA256SUMS
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3

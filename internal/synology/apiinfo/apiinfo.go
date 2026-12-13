@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+
+	"synocli/internal/redact"
 )
 
 type Entry struct {
@@ -33,7 +35,7 @@ func Discover(ctx context.Context, endpoint string, client *http.Client) (map[st
 	if err != nil {
 		return nil, fmt.Errorf("build api info request: %w", err)
 	}
-	resp, err := client.Do(req)
+	resp, err := redact.Do(client, req)
 	if err != nil {
 		return nil, fmt.Errorf("request api info: %w", err)
 	}

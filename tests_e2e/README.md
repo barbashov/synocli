@@ -1,108 +1,44 @@
-# synocli end-to-end tests
+# Live DSM tests
 
-A pytest suite that exercises the `synocli` binary against a live Synology
-NAS. Not part of CI — run locally before cutting a release or when reviewing
-a change that touches CLI surface, command output, or error handling.
+Run only with permission for the chosen NAS, account and options. Default checks read metadata, test input validation and log in with valid credentials. No test intentionally tries an invalid password on DSM. CI uses `tests_offline` with loopback servers.
 
-## Running via Docker (recommended)
-
-No host Python or Go install required — just Docker. The image is multi-stage:
-it builds `synocli` and bundles pytest with all dependencies.
-
-```
-make test-e2e \
-  ENDPOINT=https://nas.local:5001 \
-  CREDS=./.creds \
-  INSECURE_TLS=1
+```bash
+make test-e2e ENDPOINT="$ENDPOINT" CREDS="$CREDS"
+make test-e2e ENDPOINT="$ENDPOINT" CREDS="$CREDS" SANDBOX=1 BASE=/Data
 ```
 
-Useful Makefile variables:
+Use a real File Station path returned by `fs shares`. Use `INSECURE_TLS=1` only when necessary. Only `1` enables a Make toggle. Run selected cases with `PYTEST_ARGS="-k test_tree"`. Use `E2E_IMAGE` to select a Docker tag and `E2E_CACHE` to select a persistent journal directory.
 
-| Variable | Effect |
-|---|---|
-| `ENDPOINT` | (required) DSM endpoint, e.g. `https://nas.local:5001` |
-| `CREDS` | (required) path to a credentials file (`user=...`, `password=...`); bind-mounted read-only, perms normalized inside the container |
-| `INSECURE_TLS=1` | Pass `--insecure-tls` to synocli |
-| `BASE=/volume1/synocli-e2e` | Remote sandbox root (default `/volume1/synocli-e2e`) |
-| `DS_DESTINATION=/path` | Download Station destination folder |
-| `REFRESH_TORRENT_CACHE=1` | Re-fetch the webtorrent.io fixture (else cached in `tests_e2e/.cache/webtorrent/`) |
-| `PYTEST_ARGS="-k bandwidth -x"` | Forwarded to pytest (test selection, fail-fast, etc.) |
-| `E2E_IMAGE=synocli-e2e:latest` | Override the image tag |
+For native runs use Python 3.10+ on Linux or macOS with the dependencies in `pyproject.toml`.
 
-To rebuild the image explicitly (e.g., after editing the Dockerfile):
-
-```
-make test-e2e-build
-```
-
-The container is invoked with `--user $(id -u):$(id -g)` so the persisted
-cache directory (`tests_e2e/.cache/`) stays owned by the host user.
-
-## Running without Docker
-
-If you'd rather skip the container, install the deps in a virtualenv and
-run pytest directly:
-
-```
+```bash
 make build
-python3 -m venv .venv
-source .venv/bin/activate
-pip install "pytest>=8.0" "pytest-timeout>=2.3" "pytest-subtests>=0.13"
-pytest tests_e2e/ -v \
-  --endpoint https://nas.local:5001 \
-  --credentials-file ./.creds \
-  --insecure-tls
+python3 -m pip install pytest pytest-timeout pytest-subtests
+python3 -m pytest tests_e2e --collect-only
+python3 -m pytest tests_e2e --bin ./bin/synocli --endpoint "$ENDPOINT" --credentials-file "$CREDS"
 ```
 
-Useful pytest options (forward via `PYTEST_ARGS=...` when using Docker):
+| Make | pytest | Scope |
+| --- | --- | --- |
+| `INSECURE_TLS=1` | `--insecure-tls` | Disable certificate verification |
+| `SANDBOX=1 BASE=/Data` | `--sandbox --base /Data` | Write inside a new random child of an existing directory and create isolated DS tasks |
+| `DS_DESTINATION=Data` | `--ds-destination Data` | Optional check that the DS base matches the FS base. Each DS task uses a unique child with `--to` |
+| `EXTERNAL=1` | `--external` | Requires sandbox. Have DS fetch a pinned GitHub README, then check length and SHA-256 through FS |
+| `GLOBAL_SETTINGS=1` | `--global-settings` | Temporarily change bandwidth and concurrent task limits on an empty queue, read back and restore |
+| `PYTEST_ARGS="--allow-skip-on-unreachable"` | `--allow-skip-on-unreachable` | Skip only connection failures or timeouts at startup |
 
-| Flag | Purpose |
-|---|---|
-| `--bin <path>` | Path to the `synocli` binary (default `./bin/synocli` — auto-set inside the Docker image) |
-| `--base <path>` | Remote sandbox root (default `/volume1/synocli-e2e`); a per-run subdirectory is created and recursively deleted at session end |
-| `--ds-destination <path>` | Download Station destination folder (DSM default when unset) |
-| `--refresh-torrent-cache` | Force re-fetch of the webtorrent.io fixture (otherwise cached in `tests_e2e/.cache/webtorrent/`) |
-| `--allow-skip-on-unreachable` | Skip rather than `pytest.exit` when the initial `auth ping` fails — useful during dev loops |
-| `-k <expr>` | Standard pytest test selection |
-| `-m fs` / `-m ds` | Run only the file-station or download-station suite |
+## Safety and recovery
 
-## What lives where
+Use a dedicated test account and a private base directory. The harness isolates HOME, disables update checks and never replays failed commands for debug output. Synthetic private torrent metadata and random magnet hashes avoid public fixture downloads. DS may still contact peers or trackers.
 
-- `lib/cli.py` — `SynoCLI` runner. On non-zero exit it auto-retries with
-  `--debug` once and surfaces both stderr blobs.
-- `lib/fs_helpers.py` — race-tolerant stop helper (`assert_stop_or_finished`),
-  shared by every FS async test.
-- `lib/webtorrent.py` — caches the upstream Big Buck Bunny `.torrent` + magnet
-  in `tests_e2e/.cache/webtorrent/` keyed by SHA256 of the source URL.
-- `conftest.py` — session fixtures: `cli`, `sandbox_root` (recursive sweep
-  on teardown), `ds_task_tracker` (durable JSON log, pre-/post-sweep),
-  `bandwidth_snapshot`, `max_tasks_snapshot`, `torrent_fixture`.
-- `tests/` — one file per command group; see file names.
+Mutating fixtures lock per endpoint in `tests_e2e/.cache`. Share this journal directory between local runs. Other machines and endpoint aliases cannot be locked automatically. Avoid concurrent settings edits. A settings journal is created before changes. A different current value blocks restoration and fails teardown. Check the original and target values against current settings before resolving any retained journal.
 
-## State and cleanup
+The harness registers returned IDs immediately. Cleanup verifies identity, destination and creation time, then confirms disappearance. An ambiguous create, stale ID or failed delete leaves the journal and sandbox for inspection. After interruption verify NAS, user, timestamp, directory and ownership marker manually. Never reuse IDs from a previous run or clear global queues. Remove only verified test artifacts. Keep journal files private.
 
-- **Remote FS state**: `sandbox_root` creates `<base>/run-<id>/` per session
-  and recursively deletes it on teardown. Individual tests use the
-  `fs_sandbox` fixture which carves out a per-test subdirectory.
-- **DS tasks**: every task ID created via `ds add` is logged to
-  `tests_e2e/.cache/ds-task-ids.jsonl`. On session start the tracker sweeps
-  any IDs left behind by an interrupted prior run; on teardown it sweeps the
-  current run.
-- **DS bandwidth / max-tasks**: snapshot fixtures capture the values before
-  each test and restore them in the `finally` half of the yield, so a
-  crashed `set` test doesn't leave the NAS in an unexpected state.
+## Coverage
 
-## Auth, info, FS and DS coverage
-
-| Area | File |
-|---|---|
-| `auth ping`, `auth whoami`, `auth api-info`, bad-credential exit-2 | `tests/test_auth.py` |
-| `info`, `info utilization`, `info disks`, `info disks smart` (+ `--disk`) | `tests/test_info.py` |
-| FS upload/rename/get/download/cp/mv/list/md5/delete (ordered subtests) | `tests/test_fs_lifecycle.py` |
-| FS async search / dir-size / md5 with race-tolerant stop | `tests/test_fs_async.py` |
-| FS compress/extract sync + async | `tests/test_fs_archive.py` |
-| FS `tasks` list + `tasks-clear` | `tests/test_fs_tasks.py` |
-| DS add (URL / magnet / torrent) / list / get / pause / wait timeout (exit 5) / resume / watch snapshot / delete | `tests/test_ds_lifecycle.py` |
-| DS `files list` / `files set` (--skip/--all) / `files priority` on a multi-file torrent + out-of-range exit 1 + unknown-task exit 3 | `tests/test_ds_files.py` |
-| DS bandwidth get/set with restore + validation | `tests/test_ds_bandwidth.py` |
-| DS max-tasks get/set with restore + range/parse validation | `tests/test_ds_max_tasks.py` |
+- `test_auth` and `test_info` cover identity, discovery, human output, utilization, disk health and SMART.
+- `test_ds_lifecycle` covers list, get, JSONL watch, torrent pause/wait/resume, magnet and optional external download integrity. A mismatch fails even when DS reports finished. Check NAS DNS, proxy and redirects independently if the saved file is an HTML login page.
+- `test_ds_files`, `test_ds_bandwidth` and `test_ds_max_tasks` cover BT selection, priority, validation and optional settings round trips.
+- `test_fs_lifecycle`, `test_fs_async` and `test_fs_archive` cover bytes, MD5, path changes, recursive upload, task polling, stop races and archive contents.
+- `test_fs_tasks` only clears an ID created by that test when DSM exposes it in background history. Otherwise it skips the clear operation.

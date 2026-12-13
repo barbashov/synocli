@@ -3,218 +3,164 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Optional
+
+from .waits import remaining
 
 
 class CLIError(AssertionError):
-    """Raised when a synocli invocation that was expected to succeed did not.
-
-    Carries the original CLIResult plus the stderr of an automatic --debug
-    retry (when one was performed) so the failure message is self-contained.
-    """
-
-    def __init__(self, message: str, result: "CLIResult", debug_stderr: str = "") -> None:
-        super().__init__(message)
+    def __init__(self, result):
         self.result = result
-        self.debug_stderr = debug_stderr
+        error = (result.envelope or {}).get("error") or {}
+        super().__init__(
+            f"{result.args[0]} exited {result.exit_code}, "
+            f"code={error.get('code')} DSM={result.synology_code()}"
+        )
 
 
-@dataclass
+@dataclass(repr=False)
 class CLIResult:
-    args: list[str]
+    args: tuple[str, ...]
     exit_code: int
     stdout: str
     stderr: str
-    envelope: Optional[dict] = None
-    debug_stderr: str = ""
+    envelope: dict | None = None
 
     def envelope_or_raise(self) -> dict:
-        if self.envelope is None:
-            raise AssertionError(
-                f"command produced no JSON envelope; stdout={self.stdout!r} stderr={self.stderr!r}"
-            )
+        if not isinstance(self.envelope, dict):
+            raise TypeError("missing JSON envelope")
         return self.envelope
 
-    def synology_code(self) -> Optional[int]:
-        env = self.envelope or {}
-        err = env.get("error") or {}
-        details = err.get("details") or {}
-        code = details.get("synology_code")
-        return code if isinstance(code, int) else None
-
-
-@dataclass
-class SynoCLI:
-    bin_path: Path
-    endpoint: str
-    credentials_file: Optional[Path]
-    insecure_tls: bool
-    invocation_log: Optional[Path] = None
-    extra_args: list[str] = field(default_factory=list)
-
-    def _base_args(self) -> list[str]:
-        args: list[str] = [str(self.bin_path), "--endpoint", self.endpoint]
-        if self.credentials_file is not None:
-            args.extend(["--credentials-file", str(self.credentials_file)])
-        if self.insecure_tls:
-            args.append("--insecure-tls")
-        args.extend(self.extra_args)
-        return args
-
-    def build_cmd(self, *args: str) -> list[str]:
-        """Return the full argv for streaming/Popen callers that can't use run()."""
-        return self._base_args() + list(args)
-
-    def with_credentials(self, credentials_file: Path) -> "SynoCLI":
-        return SynoCLI(
-            bin_path=self.bin_path,
-            endpoint=self.endpoint,
-            credentials_file=credentials_file,
-            insecure_tls=self.insecure_tls,
-            invocation_log=self.invocation_log,
-            extra_args=list(self.extra_args),
+    def synology_code(self) -> int | None:
+        return (((self.envelope or {}).get("error") or {}).get("details") or {}).get(
+            "synology_code"
         )
 
-    def _log_invocation(self, args: Iterable[str]) -> None:
-        if not self.invocation_log:
-            return
-        try:
-            self.invocation_log.parent.mkdir(parents=True, exist_ok=True)
-            with self.invocation_log.open("a", encoding="utf-8") as fh:
-                # Strip transport-only args so the log shows the user-visible
-                # command shape, matching how the bash scripts logged ">>> ..."
-                redacted: list[str] = []
-                skip_next = False
-                for a in args:
-                    if skip_next:
-                        skip_next = False
-                        continue
-                    if a in ("--endpoint", "--credentials-file"):
-                        skip_next = True
-                        continue
-                    if a == "--insecure-tls":
-                        continue
-                    redacted.append(a)
-                fh.write(" ".join(redacted) + "\n")
-        except OSError:
-            # Logging is best-effort; never let it break a test.
-            pass
 
-    def run(
-        self,
-        *args: str,
-        json_output: bool = True,
-        check: bool = True,
-        timeout: float = 120.0,
-        stdin: Optional[str] = None,
-        retry_with_debug: bool = True,
-    ) -> CLIResult:
-        cmd = self._base_args() + list(args)
-        if json_output and "--json" not in cmd:
-            cmd.append("--json")
-        self._log_invocation(cmd)
-        proc = subprocess.run(
-            cmd,
-            input=stdin,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
+def validate(env, args, success=True):
+    assert isinstance(env, dict) and env.get("ok") is success
+    command = list(args[:2])
+    if len(command) > 1:
+        command[1] = {"cp": "copy", "mv": "move", "rm": "delete", "ls": "list"}.get(
+            command[1], command[1]
         )
-        envelope: Optional[dict] = None
-        if json_output and proc.stdout:
-            try:
-                envelope = json.loads(proc.stdout)
-            except json.JSONDecodeError:
-                envelope = None
-        result = CLIResult(
-            args=list(args),
-            exit_code=proc.returncode,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
-            envelope=envelope,
-        )
-
-        if check and proc.returncode != 0:
-            debug_stderr = ""
-            if retry_with_debug and "--debug" not in cmd:
-                debug_cmd = cmd + ["--debug"]
-                self._log_invocation(debug_cmd)
-                debug_proc = subprocess.run(
-                    debug_cmd,
-                    input=stdin,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                )
-                debug_stderr = debug_proc.stderr
-                result.debug_stderr = debug_stderr
-            raise CLIError(
-                self._format_failure(cmd, result),
-                result,
-                debug_stderr=debug_stderr,
-            )
-        return result
-
-    def run_expect_failure(
-        self,
-        *args: str,
-        exit_code: Optional[int] = None,
-        code: Optional[str] = None,
-        timeout: float = 120.0,
-        stdin: Optional[str] = None,
-    ) -> CLIResult:
-        result = self.run(*args, check=False, timeout=timeout, stdin=stdin)
-        if result.exit_code == 0:
-            raise AssertionError(
-                f"expected command to fail but it succeeded: {' '.join(args)}\n"
-                f"stdout={result.stdout!r}"
-            )
-        if exit_code is not None and result.exit_code != exit_code:
-            raise AssertionError(
-                f"expected exit code {exit_code}, got {result.exit_code} "
-                f"for: {' '.join(args)}\nstdout={result.stdout!r}\nstderr={result.stderr!r}"
-            )
-        if code is not None:
-            env = result.envelope or {}
-            err = env.get("error") or {}
-            actual_code = err.get("code")
-            if actual_code != code:
-                raise AssertionError(
-                    f"expected envelope error code {code!r}, got {actual_code!r} "
-                    f"for: {' '.join(args)}\nenvelope={env!r}"
-                )
-        return result
-
-    @staticmethod
-    def _format_failure(cmd: list[str], result: CLIResult) -> str:
-        shown = " ".join(cmd)
-        lines = [
-            f"synocli command failed (exit {result.exit_code}): {shown}",
-            f"stdout: {result.stdout.strip()}",
-            f"stderr: {result.stderr.strip()}",
-        ]
-        if result.debug_stderr:
-            lines.append("--debug retry stderr:")
-            lines.append(result.debug_stderr.strip())
-        return "\n".join(lines)
-
-
-def assert_envelope_ok(result: CLIResult) -> dict:
-    env = result.envelope_or_raise()
-    for key in ("ok", "command", "meta"):
-        if key not in env:
-            raise AssertionError(f"envelope missing {key!r}: {env!r}")
-    if env.get("ok") is not True:
-        raise AssertionError(f"expected ok=true, got {env.get('ok')!r}: {env!r}")
+    if len(args) > 2 and (
+        command[1] in ("files", "bandwidth", "max-tasks", "disks")
+        or args[2] in ("status", "stop", "results", "clear")
+    ):
+        command.append(args[2])
+    assert env.get("command") == " ".join(command)
+    meta = env["meta"]
+    assert (
+        meta["timestamp"]
+        and isinstance(meta["duration_ms"], int)
+        and meta["duration_ms"] >= 0
+    )
+    if success:
+        assert meta["endpoint"] and isinstance(meta["api_version"], dict)
+        assert not env.get("error") and isinstance(env["data"], dict)
+    else:
+        assert env["error"]["code"] and env["error"]["message"]
     return env
 
 
-def envelope_data(result: CLIResult) -> dict:
-    env = assert_envelope_ok(result)
-    data = env.get("data") or {}
-    if not isinstance(data, dict):
-        raise AssertionError(f"envelope.data is not a dict: {data!r}")
-    return data
+@dataclass(repr=False)
+class SynoCLI:
+    bin_path: Path
+    endpoint: str
+    credentials_file: Path
+    insecure_tls: bool
+    home: Path
+
+    @property
+    def env(self):
+        return dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home))
+
+    def build_cmd(self, *args):
+        return [
+            str(self.bin_path),
+            "--no-update-check",
+            "--endpoint",
+            self.endpoint,
+            "--credentials-file",
+            str(self.credentials_file),
+            *(["--insecure-tls"] if self.insecure_tls else []),
+            *args,
+        ]
+
+    def run(self, *args, json_output=True, check=True, timeout=120, stdin=None):
+        cmd = self.build_cmd(*(["--json"] if json_output else []), *args)
+        proc = subprocess.run(
+            cmd,
+            input=stdin,
+            env=self.env,
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=remaining(timeout),
+        )
+        result = CLIResult(args, proc.returncode, proc.stdout, proc.stderr)
+        if json_output:
+            try:
+                result.envelope = json.loads(proc.stdout)
+            except ValueError:
+                raise CLIError(result) from None
+            validate(result.envelope, args, proc.returncode == 0)
+            if proc.stderr.strip():
+                raise AssertionError("unexpected stderr in JSON mode")
+        if check and proc.returncode:
+            raise CLIError(result)
+        return result
+
+    def run_expect_failure(self, *args, exit_code=None, code=None, **kwargs):
+        result = self.run(*args, check=False, **kwargs)
+        assert result.exit_code and (exit_code is None or result.exit_code == exit_code)
+        if code:
+            assert result.envelope["error"]["code"] == code
+        return result
+
+
+def assert_envelope_ok(result):
+    if result.exit_code:
+        raise CLIError(result)
+    return validate(result.envelope_or_raise(), result.args)
+
+
+def envelope_data(result):
+    return assert_envelope_ok(result)["data"]
+
+
+def watch_snapshot(cli, *args, timeout=20):
+    import selectors
+    import time
+
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(
+        cli.build_cmd("--json", *args, "--watch"),
+        env=cli.env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    ) as proc:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                data = bytearray()
+                while b"\n" not in data:
+                    left = deadline - time.monotonic()
+                    if left <= 0 or not selector.select(left):
+                        raise TimeoutError("watch produced no complete line")
+                    block = os.read(proc.stdout.fileno(), 65536)
+                    if not block or len(data) > 16 * 1024 * 1024:
+                        raise AssertionError("incomplete or oversized JSONL")
+                    data.extend(block)
+                env = validate(json.loads(data.split(b"\n", 1)[0]), args)
+                assert env["data"]["event"] == "snapshot"
+                return env["data"]
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()

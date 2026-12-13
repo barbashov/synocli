@@ -47,7 +47,7 @@ func newTaskStartCmd(ac *appContext, apiKey, cmdName, title, method string, args
 				if !async {
 					status, err := s.fsClient.WaitTask(ctx, apiKey, taskID, interval, maxWait)
 					if err != nil {
-						return nil, err
+						return nil, taskError(taskID, err)
 					}
 					out["status"] = status
 				}
@@ -55,7 +55,8 @@ func newTaskStartCmd(ac *appContext, apiKey, cmdName, title, method string, args
 				if ac.opts.JSON {
 					return out, nil
 				}
-				cmdutil.PrintKVBlock(ac.out, title, []cmdutil.KVField{{Label: "Task ID", Value: taskID}})
+				status, _ := out["status"].(map[string]any)
+				printTaskStatus(ac.out, title, taskID, status)
 				return nil, nil
 			})
 		},
@@ -77,10 +78,13 @@ func newTaskStatusCmd(ac *appContext, apiKey, parentName, title string) *cobra.C
 				if err := s.fsClient.Call(ctx, apiKey, "status", makeValues("taskid", args[0]), &out); err != nil {
 					return nil, err
 				}
+				if err := filestation.TaskFailure(out); err != nil {
+					return nil, taskError(args[0], err)
+				}
 				if ac.opts.JSON {
 					return out, nil
 				}
-				cmdutil.PrintKVBlock(ac.out, title, []cmdutil.KVField{{Label: "Task ID", Value: args[0]}, {Label: "Finished", Value: filestation.ValueFromMap(out, "finished")}})
+				printTaskStatus(ac.out, title, args[0], out)
 				return nil, nil
 			})
 		},
@@ -221,4 +225,23 @@ func printBackgroundTasks(w io.Writer, out map[string]any) {
 	}
 	cmdutil.PrintKVBlock(w, "Background Tasks", []cmdutil.KVField{{Label: "Count", Value: fmt.Sprintf("%d", len(tasks))}})
 	cmdutil.PrintTable(w, []string{"Task ID", "API", "Status", "Progress"}, rows)
+}
+
+func taskError(id string, err error) error {
+	cause := toAppError(err)
+	e := apperr.Wrap(apperr.Code(cause), "task "+id, apperr.ExitCode(cause), cause)
+	e.Details = map[string]any{"task_id": id}
+	for k, v := range apperr.Details(cause) {
+		e.Details[k] = v
+	}
+	return e
+}
+func printTaskStatus(w io.Writer, title, id string, status map[string]any) {
+	fields := []cmdutil.KVField{{Label: "Task ID", Value: id}}
+	for _, key := range []string{"finished", "status", "progress", "md5", "total_size", "num_file", "num_dir", "size"} {
+		if v, ok := status[key]; ok {
+			fields = append(fields, cmdutil.KVField{Label: key, Value: fmt.Sprint(v)})
+		}
+	}
+	cmdutil.PrintKVBlock(w, title, fields)
 }

@@ -2,12 +2,11 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -209,7 +208,11 @@ func newFSGetCmd(ac *appContext) *cobra.Command {
 				}
 				if failedAll {
 					first := files[0]
-					return nil, &filestation.APIError{Code: fsFileErrorCode(first), Path: filestation.ValueFromMap(first, "path")}
+					failure := &filestation.APIError{Code: fsFileErrorCode(first), Path: filestation.ValueFromMap(first, "path")}
+					for _, f := range files {
+						failure.Failures = append(failure.Failures, filestation.PathError{Path: filestation.ValueFromMap(f, "path"), Code: fsFileErrorCode(f)})
+					}
+					return nil, failure
 				}
 				if ac.opts.JSON {
 					return out, nil
@@ -350,7 +353,7 @@ func newFSCopyCmd(ac *appContext, move bool) *cobra.Command {
 				if !async {
 					status, err := s.fsClient.WaitTask(ctx, filestation.APICopyMove, taskID, interval, maxWait)
 					if err != nil {
-						return nil, err
+						return nil, taskError(taskID, err)
 					}
 					out["status"] = status
 					out["waited"] = true
@@ -364,6 +367,7 @@ func newFSCopyCmd(ac *appContext, move bool) *cobra.Command {
 			})
 		},
 	}
+	addTransferCommands(cmd, ac, filestation.APICopyMove, verb)
 	if move {
 		cmd.Aliases = []string{"mv"}
 	} else {
@@ -387,6 +391,11 @@ func newFSDeleteCmd(ac *appContext) *cobra.Command {
 		Short:   "Delete files/folders",
 		Args:    cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			for _, p := range args {
+				if slices.Contains(strings.Split(p, "/"), "..") {
+					return apperr.New("validation_error", "delete path cannot contain ..", 1)
+				}
+			}
 			args = cleanFolderPaths(args)
 			return ac.withSession(cmd, joinCommand("fs", "delete"), func(ctx context.Context, s *session) (any, error) {
 				if err := s.fsClient.EnsureDeleteSafety(ctx, args, recursive); err != nil {
@@ -401,6 +410,9 @@ func newFSDeleteCmd(ac *appContext) *cobra.Command {
 					out := map[string]any{}
 					if err := s.fsClient.Call(ctx, filestation.APIDelete, "delete", params, &out); err != nil {
 						return nil, err
+					}
+					if out == nil {
+						out = map[string]any{}
 					}
 					out["waited"] = true
 					if ac.opts.JSON {
@@ -430,6 +442,7 @@ func newFSDeleteCmd(ac *appContext) *cobra.Command {
 			})
 		},
 	}
+	addTransferCommands(cmd, ac, filestation.APIDelete, "delete")
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "Delete directories recursively")
 	cmd.Flags().BoolVar(&async, "async", false, "Run async delete task")
 	return cmd
@@ -449,7 +462,10 @@ func newFSUploadCmd(ac *appContext) *cobra.Command {
 			}
 			args[1] = cleanFolderPath(args[1])
 			return ac.withSession(cmd, joinCommand("fs", "upload"), func(ctx context.Context, s *session) (any, error) {
-				st, err := os.Stat(args[0])
+				st, err := os.Lstat(filepath.Clean(args[0]))
+				if err == nil && (!st.IsDir() && !st.Mode().IsRegular() || !strings.HasPrefix(args[1], "/")) {
+					return nil, apperr.New("validation_error", "upload requires a regular file or directory and an absolute remote path", 1)
+				}
 				if err != nil {
 					return nil, fmt.Errorf("stat local path: %w", err)
 				}
@@ -500,20 +516,16 @@ func newFSDownloadCmd(ac *appContext) *cobra.Command {
 				}
 				resp, err := s.fsClient.Download(ctx, makeValues("path", pathsJSON, "mode", mode))
 				if err != nil {
+					// Some DSM builds return a bare HTTP 404. Confirm the path with
+					// getinfo so a missing route is not misreported as a missing file.
+					if len(args) == 1 && apperr.Details(err)["http_status"] == 404 {
+						if exists, _, probeErr := s.fsClient.Exists(ctx, cleanFolderPath(args[0])); probeErr == nil && !exists {
+							return nil, &filestation.APIError{Code: 408, Path: args[0]}
+						}
+					}
 					return nil, err
 				}
 				defer func() { _ = resp.Body.Close() }()
-				if resp.StatusCode != http.StatusOK {
-					body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-					return nil, fmt.Errorf("download failed: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-				}
-				if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "json") {
-					var out map[string]any
-					if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-						return nil, fmt.Errorf("decode error response: %w", err)
-					}
-					return nil, fmt.Errorf("download failed: %v", out)
-				}
 				n, err := streamToFileAtomic(outputPath, resp.Body)
 				if err != nil {
 					return nil, err
@@ -626,9 +638,6 @@ func streamToFileAtomic(outputPath string, body io.Reader) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("write output file: %w", err)
 	}
-	if err := tmp.Chmod(0o644); err != nil {
-		return 0, fmt.Errorf("set output file mode: %w", err)
-	}
 	if err := tmp.Close(); err != nil {
 		return 0, fmt.Errorf("close output file: %w", err)
 	}
@@ -637,4 +646,8 @@ func streamToFileAtomic(outputPath string, body io.Reader) (int64, error) {
 	}
 	success = true
 	return n, nil
+}
+
+func addTransferCommands(cmd *cobra.Command, ac *appContext, key, verb string) {
+	cmd.AddCommand(newTaskStatusCmd(ac, key, verb, "Check "+verb+" status"), newTaskStopCmd(ac, key, verb, "Stop "+verb+" task"))
 }

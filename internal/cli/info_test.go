@@ -2,10 +2,12 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 
+	"synocli/internal/cmdutil"
 	"synocli/internal/synology/storage"
 	"synocli/internal/synology/system"
 )
@@ -331,5 +333,25 @@ func TestRenderInfoHumanFlagsTemperatureWarn(t *testing.T) {
 	// PrintKVBlock with a non-TTY writer renders the badge as ASCII "WARN".
 	if !strings.Contains(out, "WARN") {
 		t.Fatalf("expected WARN badge in output: %s", out)
+	}
+}
+
+func TestUnknownDiskHealthAndLife(t *testing.T) {
+	var disk storage.Disk
+	if err := json.Unmarshal([]byte("{\"isSsd\":true}"), &disk); err != nil {
+		t.Fatal(err)
+	}
+	ui := cmdutil.NewHumanUI(&bytes.Buffer{})
+	text, warn := diskHealthCell(ui, diskRow{Disk: disk})
+	if !warn || !strings.Contains(text, "unknown") || strings.Contains(text, "0%") {
+		t.Fatal(text)
+	}
+	var health storage.HealthInfo
+	if err := json.Unmarshal([]byte("{\"overview\":{\"smart\":\"normal\",\"read_only\":true,\"below_remain_life_thr\":true}}"), &health); err != nil {
+		t.Fatal(err)
+	}
+	text, warn = diskHealthCell(ui, diskRow{Disk: disk, Health: &health})
+	if !warn || !strings.Contains(text, "life-low") || !strings.Contains(text, "read-only") {
+		t.Fatal(text)
 	}
 }

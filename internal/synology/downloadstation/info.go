@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+
+	"synocli/internal/redact"
 )
 
 const (
@@ -77,13 +79,17 @@ func (c *Client) infoBaseValues(method string) url.Values {
 }
 
 func (c *Client) doInfoRequest(ctx context.Context, vals url.Values, out any) error {
-	u := c.endpoint + infoPath + "?" + vals.Encode()
+	path, err := c.apiPath(infoAPIName, infoPath, infoVersion)
+	if err != nil {
+		return err
+	}
+	u := c.endpoint + path + "?" + vals.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return fmt.Errorf("build request: %w", err)
 	}
 	req.AddCookie(&http.Cookie{Name: "id", Value: c.sid})
-	resp, err := c.http.Do(req)
+	resp, err := redact.Do(c.http, req)
 	if err != nil {
 		return fmt.Errorf("request failed: %w", err)
 	}

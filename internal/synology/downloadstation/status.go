@@ -43,7 +43,7 @@ func NormalizeStatus(raw string) string {
 		return "finished"
 	case "seeding":
 		return "seeding"
-	case "error":
+	case "error", "failed", "canceled", "cancelled", "aborted":
 		return "error"
 	default:
 		return "unknown"

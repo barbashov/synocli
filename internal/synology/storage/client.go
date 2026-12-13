@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"synocli/internal/redact"
 )
 
 const (
@@ -76,7 +78,7 @@ func (c *Client) callAPIJSON(ctx context.Context, api string, version int, metho
 		return fmt.Errorf("build request: %w", err)
 	}
 	req.AddCookie(&http.Cookie{Name: "id", Value: c.sid})
-	resp, err := c.http.Do(req)
+	resp, err := redact.Do(c.http, req)
 	if err != nil {
 		return fmt.Errorf("request failed: %w", err)
 	}
